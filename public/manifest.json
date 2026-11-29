@@ -1,0 +1,10 @@
+{
+  "name": "Vachan — Spoken Contracts",
+  "short_name": "Vachan",
+  "description": "Voice-first Spoken Contract protocol for India's verbal economy",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0b1120",
+  "theme_color": "#0b1120",
+  "orientation": "portrait"
+}

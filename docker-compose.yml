@@ -1,0 +1,12 @@
+services:
+  vachan:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: vachan-spoken-contracts
+    ports:
+      - "3000:3000"
+    environment:
+      - PORT=3000
+      - NODE_ENV=production
+    restart: unless-stopped
