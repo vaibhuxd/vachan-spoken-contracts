@@ -1,8 +1,10 @@
 node_modules/
 dist/
+.netlify/
 .env
 .env.local
 *.log
 .DS_Store
 Thumbs.db
 pitch-deck/*.tmp
+demo/*.mp4
