@@ -701,6 +701,21 @@ export class VachanAudioEngine {
     this.isCapturingPcm = true;
   }
 
+  hasRealHardwareStream(): boolean {
+    return Boolean(this.stream && this.audioCtx);
+  }
+
+  getSampleRate(): number {
+    return this.audioCtx?.sampleRate || 48000;
+  }
+
+  stopPcmCaptureRaw(): { chunks: Float32Array[]; sampleRate: number } {
+    this.isCapturingPcm = false;
+    const chunks = this.pcmChunks;
+    this.pcmChunks = [];
+    return { chunks, sampleRate: this.audioCtx?.sampleRate || 48000 };
+  }
+
   stopPcmCaptureAndEncodeWav(): string | null {
     this.isCapturingPcm = false;
     if (this.pcmChunks.length === 0 || !this.audioCtx) return null;

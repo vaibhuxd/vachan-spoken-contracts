@@ -45,8 +45,7 @@ import {
   sha256Hex,
 } from './engine/cryptoSeal';
 import {
-  ContinuousSpeechListener,
-  isWebSpeechSupported,
+  encodePcm16kWavBase64,
   speakAloud,
   stopSpeakingNow,
   transcribeWithCloudStt,
@@ -54,6 +53,11 @@ import {
   VachanAudioEngine,
   VoiceGender,
 } from './engine/audioEngine';
+import {
+  isLocalWhisperReady,
+  loadLocalWhisper,
+  transcribeWithLocalWhisper,
+} from './engine/localWhisper';
 import {
   loadContractsFromVault,
   saveContractToVault,
@@ -113,14 +117,19 @@ export default function App() {
   const [wisprFlowKey, setWisprFlowKey] = useState('');
   const [sarvamKey, setSarvamKey] = useState('');
   const [serverHasCloudStt, setServerHasCloudStt] = useState(false);
-  const [isRecordingCloudStt, setIsRecordingCloudStt] = useState(false);
+  const [whisperProgress, setWhisperProgress] = useState<number>(0);
+  const [isRecordingTurn, setIsRecordingTurn] = useState(false);
 
   const audioEngineRef = useRef<VachanAudioEngine | null>(null);
-  const speechListenerRef = useRef<ContinuousSpeechListener | null>(null);
   const silenceTimerRef = useRef<number | null>(null);
   const isSpeakingRef = useRef<boolean>(false);
-  const isUserSpeakingRef = useRef<boolean>(false);
-  const noiseCounterRef = useRef<number>(0);
+  const isRecordingTurnRef = useRef<boolean>(false);
+  const speechDetectedInTurnRef = useRef<boolean>(false);
+  const lastSpeechAtRef = useRef<number>(0);
+  const turnStartedAtRef = useRef<number>(0);
+  const isTranscribingRef = useRef<boolean>(false);
+  const beginMicTurnRef = useRef<() => void>(() => {});
+  const finishMicTurnRef = useRef<() => void>(() => {});
 
   const stateRef = useRef({
     vachanState,
@@ -139,7 +148,6 @@ export default function App() {
     wisprFlowKey,
     sarvamKey,
     serverHasCloudStt,
-    isRecordingCloudStt,
   });
   stateRef.current = {
     vachanState,
@@ -158,7 +166,6 @@ export default function App() {
     wisprFlowKey,
     sarvamKey,
     serverHasCloudStt,
-    isRecordingCloudStt,
   };
 
   useEffect(() => {
@@ -170,20 +177,30 @@ export default function App() {
           setServerHasCloudStt(true);
         }
         if (data?.ttsProvider === 'elevenlabs') {
-          setEngineBadge('ElevenLabs Multilingual v2');
+          setEngineBadge('ElevenLabs · On-Device Whisper AI');
         } else if (data?.sttProvider === 'wispr-flow') {
           setEngineBadge('Wispr Flow STT · Neural Voice');
         } else {
-          setEngineBadge('Neural Indian Voice · Swara (Zero-Key)');
+          setEngineBadge('On-Device Whisper AI · Swara (Zero-Key)');
         }
       })
       .catch(() => {
-        setEngineBadge('Neural Indian Voice · Ready');
+        setEngineBadge('On-Device Whisper AI · Ready');
       });
 
+    // Silently warm-load On-Device Whisper AI (~40 MB, cached in browser after 1st visit)
+    const warmTimer = window.setTimeout(() => {
+      loadLocalWhisper((pct) => {
+        setWhisperProgress(pct);
+      }).catch(() => {
+        // Retry lazily when user taps mic
+      });
+    }, 600);
+
     return () => {
+      window.clearTimeout(warmTimer);
       stopSpeakingNow();
-      speechListenerRef.current?.stop();
+      isRecordingTurnRef.current = false;
       audioEngineRef.current?.stopMicrophone();
       if (silenceTimerRef.current) window.clearTimeout(silenceTimerRef.current);
     };
@@ -219,7 +236,13 @@ export default function App() {
     ) => {
       clearSilenceTimer();
       isSpeakingRef.current = true;
-      speechListenerRef.current?.pauseForTts();
+      // Pause PCM capture during Vachan's own voice so it never transcribes itself
+      if (isRecordingTurnRef.current) {
+        isRecordingTurnRef.current = false;
+        setIsRecordingTurn(false);
+        setIsSpeechLive(false);
+        audioEngineRef.current?.stopPcmCaptureRaw();
+      }
 
       setStatusLine(displayText);
       if (options?.hint) setSubHint(options.hint);
@@ -245,10 +268,10 @@ export default function App() {
         ttsConfig,
         onStart: (meta) => {
           if (meta.provider === 'elevenlabs') {
-            setEngineBadge('ElevenLabs Multilingual v2');
+            setEngineBadge('ElevenLabs · On-Device Whisper AI');
           } else if (meta.provider === 'neural-indian') {
             const shortName = meta.voiceName.replace(/^[a-z]{2}-[A-Z]{2}-/, '').replace('Neural', '');
-            setEngineBadge(`Neural Voice · ${shortName} (${lang.toUpperCase()})`);
+            setEngineBadge(`Whisper AI · ${shortName} (${lang.toUpperCase()})`);
           } else if (meta.provider === 'browser-fallback') {
             setEngineBadge('Offline Browser Voice Fallback');
           }
@@ -257,11 +280,11 @@ export default function App() {
 
       isSpeakingRef.current = false;
 
-      // Immediately resume continuous mic listening once Vachan finishes speaking
+      // Immediately re-arm hardware mic capture once Vachan finishes speaking
       const st = stateRef.current.vachanState;
-      if (st !== 'IDLE' && st !== 'SEALED') {
+      if (st !== 'IDLE' && st !== 'SEALED' && audioEngineRef.current?.hasRealHardwareStream()) {
         setOrbState((prev) => (prev === 'Speaking' ? 'Listening' : prev));
-        speechListenerRef.current?.resumeAfterTts();
+        beginMicTurnRef.current();
       } else if (st === 'SEALED') {
         setOrbState('Sealed');
       }
@@ -346,7 +369,10 @@ export default function App() {
     async (finalSpeakers: SpeakerProfile[], finalTerms: ContractTerms) => {
       setOrbState('Thinking');
       clearSilenceTimer();
-      speechListenerRef.current?.pauseForTts();
+      isRecordingTurnRef.current = false;
+      setIsRecordingTurn(false);
+      setIsSpeechLive(false);
+      audioEngineRef.current?.stopPcmCaptureRaw();
 
       const contractId = generateContractId();
       const timestampIso = new Date().toISOString();
@@ -404,7 +430,6 @@ export default function App() {
         });
       }
       setOrbState('Sealed');
-      speechListenerRef.current?.resumeAfterTts();
     },
     [clearSilenceTimer, vachanSpeak]
   );
@@ -676,164 +701,186 @@ export default function App() {
     ]
   );
 
-  // Keep a ref to latest processSpokenUtterance for ContinuousSpeechListener
+  // Keep a ref to latest processSpokenUtterance
   const processRef = useRef(processSpokenUtterance);
   processRef.current = processSpokenUtterance;
 
-  const ensureSpeechListenerRunning = useCallback(() => {
-    if (!speechListenerRef.current) {
-      speechListenerRef.current = new ContinuousSpeechListener({
-        onInterim: (liveText) => {
-          setInterimText(liveText);
-          const hasWords = Boolean(liveText.trim());
-          isUserSpeakingRef.current = hasWords;
-          audioEngineRef.current?.pulseVisualActivity(hasWords);
-          if (hasWords) {
-            clearSilenceTimer();
-            noiseCounterRef.current = 0;
-          }
-        },
-        onCommittedUtterance: (text, confidence) => {
-          isUserSpeakingRef.current = false;
-          audioEngineRef.current?.pulseVisualActivity(false);
-          setInterimText('');
-          processRef.current({
-            text,
-            confidence,
-            speaker: stateRef.current.activeSpeakerSlot,
-          });
-        },
-        onListeningChange: (active) => {
-          setIsSpeechLive(active);
-        },
-        onActivity: () => {
-          isUserSpeakingRef.current = true;
-          audioEngineRef.current?.pulseVisualActivity(true);
-          clearSilenceTimer();
-          noiseCounterRef.current = 0;
-        },
-        onError: (reason) => {
-          setSubHint(reason);
-        },
-      });
-    }
-    const activeLang =
-      stateRef.current.activeSpeakerSlot === 'speaker1'
-        ? stateRef.current.speakers[0].language
-        : stateRef.current.speakers[1].language;
-    speechListenerRef.current.start(SUPPORTED_LANGUAGES[activeLang].speechLocale);
-  }, [clearSilenceTimer]);
+  const beginRealMicTurn = useCallback(() => {
+    if (!audioEngineRef.current?.hasRealHardwareStream()) return;
+    if (isSpeakingRef.current || isTranscribingRef.current) return;
 
-  // Start / Interrupt Voice Orb (Zero-conflict mic ownership + clean greeting->listen handoff)
-  const startVoiceSession = useCallback(async () => {
+    speechDetectedInTurnRef.current = false;
+    lastSpeechAtRef.current = 0;
+    turnStartedAtRef.current = performance.now();
+    isRecordingTurnRef.current = true;
+    setIsRecordingTurn(true);
+    setIsSpeechLive(true);
+    setInterimText('');
+    setOrbState('Listening');
+    audioEngineRef.current.startPcmCapture();
+
+    if (!isLocalWhisperReady() && !stateRef.current.wisprFlowKey.trim() && !stateRef.current.sarvamKey.trim() && !stateRef.current.serverHasCloudStt) {
+      setSubHint(
+        whisperProgress > 0 && whisperProgress < 100
+          ? `Speak now! On-Device Whisper AI finishing load (${whisperProgress}%) — pause 1.6s or tap orb to send.`
+          : 'Speak now! Mic is live — pause 1.6s when done or tap the red orb to send.'
+      );
+    } else {
+      setSubHint('Mic live — speak naturally, pause 1.6s when done or tap the red orb to transcribe.');
+    }
+  }, [whisperProgress]);
+
+  const finishAndTranscribeTurn = useCallback(async () => {
+    if (!isRecordingTurnRef.current || isTranscribingRef.current || !audioEngineRef.current) return;
+
+    isRecordingTurnRef.current = false;
+    isTranscribingRef.current = true;
+    setIsRecordingTurn(false);
+    setIsSpeechLive(false);
+    clearSilenceTimer();
+
+    const { chunks, sampleRate } = audioEngineRef.current.stopPcmCaptureRaw();
+    setOrbState('Thinking');
+    setInterimText('');
+
     const useCloudStt = Boolean(
       stateRef.current.wisprFlowKey.trim() ||
         stateRef.current.sarvamKey.trim() ||
         stateRef.current.serverHasCloudStt
     );
 
-    if (useCloudStt && stateRef.current.isRecordingCloudStt && audioEngineRef.current) {
-      setIsRecordingCloudStt(false);
-      setIsSpeechLive(false);
-      setOrbState('Thinking');
-      setStatusLine('Transcribing with Wispr Flow / Cloud Indian ASR...');
-      const wavB64 = audioEngineRef.current.stopPcmCaptureAndEncodeWav();
-      if (wavB64) {
+    try {
+      let recognizedText = '';
+      let confidence = 0.94;
+
+      if (useCloudStt) {
+        setStatusLine('Transcribing with Wispr Flow / Cloud Indian ASR...');
+        const wavB64 = encodePcm16kWavBase64(chunks, sampleRate);
         const activeLang =
           stateRef.current.activeSpeakerSlot === 'speaker1'
             ? stateRef.current.speakers[0].language
             : stateRef.current.speakers[1].language;
-        const result = await transcribeWithCloudStt(wavB64, activeLang, {
+        const cloudRes = await transcribeWithCloudStt(wavB64, activeLang, {
           wisprFlowKey: stateRef.current.wisprFlowKey,
           sarvamKey: stateRef.current.sarvamKey,
         });
-        if (result && result.text) {
+        if (cloudRes?.text) {
+          recognizedText = cloudRes.text;
+          confidence = 0.96;
           setEngineBadge(
-            result.provider === 'wispr-flow'
+            cloudRes.provider === 'wispr-flow'
               ? 'Wispr Flow API · Neural Voice'
               : 'Sarvam Saaras · Neural Voice'
           );
-          await processRef.current({
-            text: result.text,
-            confidence: 0.96,
-            speaker: stateRef.current.activeSpeakerSlot,
-          });
-          return;
         }
       }
-      setOrbState('Listening');
-      setStatusLine('Could not hear speech — tap orb and try again');
-      return;
-    }
 
-    // If Vachan is speaking right now -> INSTANT 200ms BARGE-IN!
+      if (!recognizedText) {
+        setStatusLine(
+          isLocalWhisperReady()
+            ? 'Transcribing your voice on-device...'
+            : 'Loading On-Device Whisper AI (one-time ~40 MB cache)...'
+        );
+        recognizedText = await transcribeWithLocalWhisper(chunks, sampleRate, (pct, label) => {
+          setWhisperProgress(pct);
+          setSubHint(label);
+        });
+      }
+
+      isTranscribingRef.current = false;
+
+      if (recognizedText.length >= 2) {
+        await processRef.current({
+          text: recognizedText,
+          confidence,
+          speaker: stateRef.current.activeSpeakerSlot,
+        });
+      } else {
+        setOrbState('Listening');
+        setStatusLine('Didn’t catch clear words — speak again clearly');
+        setSubHint('Speak closer to your microphone, then pause 1.6s or tap the red orb.');
+        if (stateRef.current.vachanState !== 'IDLE' && stateRef.current.vachanState !== 'SEALED') {
+          beginMicTurnRef.current();
+        }
+      }
+    } catch (err) {
+      isTranscribingRef.current = false;
+      setOrbState('Listening');
+      setStatusLine('Transcription retry needed — tap orb and speak again');
+      setSubHint(err instanceof Error ? err.message : 'Whisper AI error');
+      if (stateRef.current.vachanState !== 'IDLE' && stateRef.current.vachanState !== 'SEALED') {
+        beginMicTurnRef.current();
+      }
+    }
+  }, [clearSilenceTimer]);
+
+  beginMicTurnRef.current = beginRealMicTurn;
+  finishMicTurnRef.current = finishAndTranscribeTurn;
+
+  // Start / Send / Interrupt Voice Orb (100% Real Hardware Mic + On-Device Whisper AI + VAD)
+  const startVoiceSession = useCallback(async () => {
+    // 1. If Vachan is speaking right now -> INSTANT 200ms BARGE-IN!
     if (isSpeakingRef.current) {
       stopSpeakingNow();
       isSpeakingRef.current = false;
-      setOrbState('Listening');
-      setStatusLine('Listening — go ahead, speak your terms');
-      if (useCloudStt && audioEngineRef.current) {
-        audioEngineRef.current.startPcmCapture();
-        setIsRecordingCloudStt(true);
-        setIsSpeechLive(true);
-      } else {
-        ensureSpeechListenerRunning();
-      }
+      beginRealMicTurn();
       return;
     }
 
+    // 2. If already recording user speech -> manual instant tap-to-transcribe!
+    if (isRecordingTurnRef.current && !isTranscribingRef.current) {
+      await finishAndTranscribeTurn();
+      return;
+    }
+
+    if (isTranscribingRef.current) return;
+
+    // 3. Open real hardware microphone once (silent GainNode(0) sink -> zero echo/feedback)
     if (!audioEngineRef.current) {
       audioEngineRef.current = new VachanAudioEngine();
     }
 
-    if (!isMicActive) {
-      const onMetrics = (metrics: { waveform: number[]; noiseDb: number; isTooNoisy: boolean }) => {
+    if (!audioEngineRef.current.hasRealHardwareStream()) {
+      const micGranted = await audioEngineRef.current.startMicrophoneForCloudStt((metrics) => {
         setWaveform(metrics.waveform);
         setNoiseDb(metrics.noiseDb);
-      };
-      if (useCloudStt) {
-        await audioEngineRef.current.startMicrophoneForCloudStt(onMetrics);
-      } else {
-        // Zero-key mode: give Web Speech API exclusive OS mic access (no getUserMedia lock!)
-        audioEngineRef.current.startVisualTelemetry(onMetrics);
+
+        // Real-time Voice Activity Detection (VAD) while recording a turn
+        if (isRecordingTurnRef.current && !isSpeakingRef.current && !isTranscribingRef.current) {
+          const now = performance.now();
+          if (metrics.rms > 0.032) {
+            if (!speechDetectedInTurnRef.current) {
+              speechDetectedInTurnRef.current = true;
+              setInterimText('Voice detected — keep speaking, pause 1.6s or tap orb to send');
+            }
+            lastSpeechAtRef.current = now;
+          } else if (
+            speechDetectedInTurnRef.current &&
+            now - lastSpeechAtRef.current >= 1650 &&
+            now - turnStartedAtRef.current >= 900
+          ) {
+            finishMicTurnRef.current();
+          }
+        }
+      });
+
+      setIsMicActive(micGranted);
+      if (!micGranted) {
+        setStatusLine('Microphone permission blocked or no mic found');
+        setSubHint('Allow Microphone in your browser address bar, or use the Quick Demo drawer below.');
+        return;
       }
-      setIsMicActive(true);
     }
 
-    if (useCloudStt) {
-      speechListenerRef.current?.stop();
-      if (vachanState === 'IDLE') {
-        stateRef.current.vachanState = 'LISTENING';
-        setVachanState('LISTENING');
-        const g = getSpokenPromptPair('greeting', speakers[0].language);
-        await vachanSpeak(g.displayText, speakers[0].language, {
-          spokenText: g.spokenText,
-          hint: 'Wispr Flow / Cloud STT armed — speak your full sentence, then tap orb to send.',
-        });
-      }
-      audioEngineRef.current.startPcmCapture();
-      setIsRecordingCloudStt(true);
-      setIsSpeechLive(true);
-      setOrbState('Listening');
-      setStatusLine('Recording 16kHz audio — speak freely, then tap orb to transcribe');
-      return;
-    }
-
+    // 4. First tap from IDLE: greet aloud, then immediately start capturing user's real voice
     if (vachanState === 'IDLE') {
-      // Update ref synchronously BEFORE greeting so vachanSpeak hands off cleanly to LISTENING
       stateRef.current.vachanState = 'LISTENING';
       setVachanState('LISTENING');
       const g = getSpokenPromptPair('greeting', speakers[0].language);
       await vachanSpeak(g.displayText, speakers[0].language, {
         spokenText: g.spokenText,
-        hint: isWebSpeechSupported()
-          ? 'Mic live now — speak your deal clearly in Hinglish or English.'
-          : 'Browser SpeechRecognition unavailable — open in Chrome or Edge.',
+        hint: 'Speaking greeting... your mic will arm automatically the moment Vachan finishes.',
       });
-      // Start SpeechRecognition cleanly AFTER greeting finishes (zero self-hearing or pause race!)
-      ensureSpeechListenerRunning();
-      setOrbState('Listening');
-      armSilenceWatchdog();
       return;
     }
 
@@ -855,26 +902,21 @@ export default function App() {
       return;
     }
 
-    ensureSpeechListenerRunning();
-    setOrbState('Listening');
-    setStatusLine('Listening continuously — speak your next term aloud');
-  }, [
-    armSilenceWatchdog,
-    ensureSpeechListenerRunning,
-    isMicActive,
-    sealedContract,
-    speakers,
-    vachanSpeak,
-    vachanState,
-  ]);
+    beginRealMicTurn();
+  }, [beginRealMicTurn, finishAndTranscribeTurn, sealedContract, speakers, vachanSpeak, vachanState]);
 
   const handleReset = () => {
     stopSpeakingNow();
     isSpeakingRef.current = false;
+    isRecordingTurnRef.current = false;
+    isTranscribingRef.current = false;
+    speechDetectedInTurnRef.current = false;
     clearSilenceTimer();
-    speechListenerRef.current?.stop();
+    audioEngineRef.current?.stopPcmCaptureRaw();
+    setIsRecordingTurn(false);
     setIsSpeechLive(false);
     setInterimText('');
+    stateRef.current.vachanState = 'IDLE';
     setVachanState('IDLE');
     setOrbState('Idle');
     setTerms(createEmptyTerms());
@@ -887,7 +929,7 @@ export default function App() {
     setIsNoiseSim(false);
     audioEngineRef.current?.setSimulatedNoise(false);
     setStatusLine('Tap the orb and speak your deal aloud');
-    setSubHint('Zero typing · Natural Neural Indian Voice · Continuous mic listening');
+    setSubHint('Zero typing · On-Device Whisper AI · Neural Indian Voice');
   };
 
   const handleTriggerDemoTurn = async (turn: DemoTurn) => {
@@ -923,7 +965,7 @@ export default function App() {
       setNoiseDb(38);
       setOrbState(vachanState === 'SEALED' ? 'Sealed' : 'Listening');
       setStatusLine('Background noise cleared — continuous mic ready');
-      speechListenerRef.current?.resumeAfterTts();
+      beginRealMicTurn();
     }
   };
 
@@ -1090,12 +1132,7 @@ export default function App() {
             <button
               type="button"
               className={`lang-pill ${activeSpeakerSlot === 'speaker1' ? 'active' : ''}`}
-              onClick={() => {
-                setActiveSpeakerSlot('speaker1');
-                speechListenerRef.current?.setLocale(
-                  SUPPORTED_LANGUAGES[speakers[0].language].speechLocale
-                );
-              }}
+              onClick={() => setActiveSpeakerSlot('speaker1')}
             >
               <Globe2 size={12} /> S1 ({speakers[0].name}):{' '}
               <strong>{SUPPORTED_LANGUAGES[speakers[0].language].code.toUpperCase()}</strong>
@@ -1103,12 +1140,7 @@ export default function App() {
             <button
               type="button"
               className={`lang-pill ${activeSpeakerSlot === 'speaker2' ? 'active' : ''}`}
-              onClick={() => {
-                setActiveSpeakerSlot('speaker2');
-                speechListenerRef.current?.setLocale(
-                  SUPPORTED_LANGUAGES[speakers[1].language].speechLocale
-                );
-              }}
+              onClick={() => setActiveSpeakerSlot('speaker2')}
             >
               <Globe2 size={12} /> S2 ({speakers[1].name}):{' '}
               <strong>{SUPPORTED_LANGUAGES[speakers[1].language].code.toUpperCase()}</strong>
