@@ -587,8 +587,9 @@ export default function App() {
           setVachanState('LISTENING');
           setOrbState('Listening');
           setStatusLine('Captured live — keep talking, mic is continuously listening');
-          setSubHint('Speak materials, advance, and deadline (or tap the next demo turn below).');
+          setSubHint('Speak remaining terms (materials, advance, deadline) — mic is live.');
           armSilenceWatchdog();
+          beginMicTurnRef.current();
         }
         return;
       }
