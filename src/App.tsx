@@ -100,7 +100,7 @@ export default function App() {
   const [subHint, setSubHint] = useState(
     'Zero typing · Natural Neural Indian Voice · Continuous mic listening'
   );
-  const [demoPanelOpen, setDemoPanelOpen] = useState(true);
+  const [demoPanelOpen, setDemoPanelOpen] = useState(false);
   const [engineBadge, setEngineBadge] = useState('Neural Indian Voice · Swara');
   const [consentTurnIndex, setConsentTurnIndex] = useState<0 | 1>(0);
 
