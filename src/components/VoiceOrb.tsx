@@ -14,44 +14,48 @@ interface VoiceOrbProps {
   subHint: string;
 }
 
+/**
+ * Pure Porcelain / Obsidian / Botanical Emerald / Crisp Crimson Palette
+ * (Zero blue, zero yellow, zero orange)
+ */
 const ORB_PALETTE: Record<
   OrbVisualState,
   { ring: string; core: string; glow: string; badge: string }
 > = {
   Idle: {
-    ring: 'rgba(249, 115, 22, 0.35)',
-    core: 'linear-gradient(135deg, #f97316 0%, #ea580c 100%)',
-    glow: '0 0 42px rgba(249, 115, 22, 0.42)',
+    ring: 'rgba(17, 24, 22, 0.22)',
+    core: 'linear-gradient(145deg, #181c1a 0%, #090c0b 100%)',
+    glow: '0 20px 44px rgba(11, 18, 16, 0.28)',
     badge: 'Tap to Start Spoken Contract',
   },
   Listening: {
-    ring: 'rgba(16, 185, 129, 0.45)',
-    core: 'linear-gradient(135deg, #10b981 0%, #059669 100%)',
-    glow: '0 0 54px rgba(16, 185, 129, 0.55)',
-    badge: 'Listening Continuously · Speak Naturally',
+    ring: 'rgba(225, 29, 72, 0.42)',
+    core: 'linear-gradient(145deg, #f43f5e 0%, #be123c 100%)',
+    glow: '0 20px 48px rgba(225, 29, 72, 0.38)',
+    badge: 'Recording Continuously · Speak Naturally',
   },
   Thinking: {
-    ring: 'rgba(139, 92, 246, 0.45)',
-    core: 'linear-gradient(135deg, #8b5cf6 0%, #6d28d9 100%)',
-    glow: '0 0 48px rgba(139, 92, 246, 0.5)',
+    ring: 'rgba(24, 24, 27, 0.3)',
+    core: 'linear-gradient(145deg, #27272a 0%, #09090b 100%)',
+    glow: '0 18px 42px rgba(24, 24, 27, 0.3)',
     badge: 'Checking Terms & Loopholes',
   },
   Speaking: {
-    ring: 'rgba(6, 182, 212, 0.48)',
-    core: 'linear-gradient(135deg, #06b6d4 0%, #0284c7 100%)',
-    glow: '0 0 52px rgba(6, 182, 212, 0.52)',
+    ring: 'rgba(5, 150, 105, 0.44)',
+    core: 'linear-gradient(145deg, #10b981 0%, #047857 100%)',
+    glow: '0 20px 48px rgba(5, 150, 105, 0.36)',
     badge: 'Vachan Speaking · Tap Orb to Interrupt',
   },
   Warning: {
-    ring: 'rgba(245, 158, 11, 0.6)',
-    core: 'linear-gradient(135deg, #f59e0b 0%, #d97706 100%)',
-    glow: '0 0 56px rgba(245, 158, 11, 0.62)',
+    ring: 'rgba(220, 38, 38, 0.5)',
+    core: 'linear-gradient(145deg, #ef4444 0%, #991b1b 100%)',
+    glow: '0 22px 50px rgba(220, 38, 38, 0.42)',
     badge: 'Attention Needed · Noise or Clarification',
   },
   Sealed: {
-    ring: 'rgba(234, 179, 8, 0.55)',
-    core: 'linear-gradient(135deg, #eab308 0%, #10b981 100%)',
-    glow: '0 0 56px rgba(16, 185, 129, 0.55)',
+    ring: 'rgba(4, 120, 87, 0.45)',
+    core: 'linear-gradient(145deg, #059669 0%, #065f46 100%)',
+    glow: '0 22px 52px rgba(4, 120, 87, 0.4)',
     badge: 'Vachan Cryptographically Sealed',
   },
 };
@@ -70,12 +74,12 @@ export const VoiceOrb: React.FC<VoiceOrbProps> = ({
   const palette = ORB_PALETTE[orbState];
 
   const renderIcon = () => {
-    if (orbState === 'Sealed') return <ShieldCheck size={42} strokeWidth={2.2} />;
-    if (orbState === 'Warning') return <AlertTriangle size={40} strokeWidth={2.2} />;
-    if (orbState === 'Speaking') return <Volume2 size={40} strokeWidth={2.2} />;
-    if (orbState === 'Thinking') return <Sparkles size={40} strokeWidth={2.2} />;
-    if (orbState === 'Listening') return <Mic size={42} strokeWidth={2.2} />;
-    return isMicActive ? <Mic size={42} strokeWidth={2.2} /> : <MicOff size={38} strokeWidth={2} />;
+    if (orbState === 'Sealed') return <ShieldCheck size={42} strokeWidth={2.1} />;
+    if (orbState === 'Warning') return <AlertTriangle size={40} strokeWidth={2.1} />;
+    if (orbState === 'Speaking') return <Volume2 size={40} strokeWidth={2.1} />;
+    if (orbState === 'Thinking') return <Sparkles size={40} strokeWidth={2.1} />;
+    if (orbState === 'Listening') return <Mic size={42} strokeWidth={2.1} />;
+    return isMicActive ? <Mic size={42} strokeWidth={2.1} /> : <MicOff size={38} strokeWidth={2} />;
   };
 
   return (
@@ -122,23 +126,20 @@ export const VoiceOrb: React.FC<VoiceOrbProps> = ({
             key={idx}
             className="wave-bar"
             style={{
-              height: `${Math.max(6, Math.round(v * 34))}px`,
+              height: `${Math.max(6, Math.round(v * 32))}px`,
               backgroundColor:
                 orbState === 'Warning'
-                  ? '#f59e0b'
-                  : orbState === 'Speaking'
-                  ? '#38bdf8'
-                  : orbState === 'Sealed'
-                  ? '#10b981'
+                  ? '#dc2626'
                   : orbState === 'Listening'
-                  ? '#34d399'
-                  : '#64748b',
+                  ? '#e11d48'
+                  : orbState === 'Speaking' || orbState === 'Sealed'
+                  ? '#059669'
+                  : '#94a39e',
             }}
           />
         ))}
       </div>
 
-      {/* Live word-by-word interim caption so you see the mic continuously hearing you */}
       {interimText && (
         <div className="interim-caption-pill">
           <span className="interim-label">Hearing live:</span> &ldquo;{interimText}&rdquo;
