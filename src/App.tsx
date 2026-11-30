@@ -685,14 +685,17 @@ export default function App() {
       speechListenerRef.current = new ContinuousSpeechListener({
         onInterim: (liveText) => {
           setInterimText(liveText);
-          isUserSpeakingRef.current = Boolean(liveText.trim());
-          if (liveText.trim()) {
+          const hasWords = Boolean(liveText.trim());
+          isUserSpeakingRef.current = hasWords;
+          audioEngineRef.current?.pulseVisualActivity(hasWords);
+          if (hasWords) {
             clearSilenceTimer();
             noiseCounterRef.current = 0;
           }
         },
         onCommittedUtterance: (text, confidence) => {
           isUserSpeakingRef.current = false;
+          audioEngineRef.current?.pulseVisualActivity(false);
           setInterimText('');
           processRef.current({
             text,
@@ -705,12 +708,12 @@ export default function App() {
         },
         onActivity: () => {
           isUserSpeakingRef.current = true;
+          audioEngineRef.current?.pulseVisualActivity(true);
           clearSilenceTimer();
           noiseCounterRef.current = 0;
         },
-        onPermissionError: (reason) => {
-          setStatusLine(reason);
-          setSubHint('You can also test the complete voice flow using the 1-tap Demo Turns below.');
+        onError: (reason) => {
+          setSubHint(reason);
         },
       });
     }
@@ -721,7 +724,7 @@ export default function App() {
     speechListenerRef.current.start(SUPPORTED_LANGUAGES[activeLang].speechLocale);
   }, [clearSilenceTimer]);
 
-  // Start / Interrupt Voice Orb (supports both Zero-Key Continuous ASR & Wispr Flow / Sarvam 16kHz WAV STT)
+  // Start / Interrupt Voice Orb (Zero-conflict mic ownership + clean greeting->listen handoff)
   const startVoiceSession = useCallback(async () => {
     const useCloudStt = Boolean(
       stateRef.current.wisprFlowKey.trim() ||
@@ -729,7 +732,6 @@ export default function App() {
         stateRef.current.serverHasCloudStt
     );
 
-    // If currently recording a Wispr Flow / Sarvam 16kHz WAV turn -> stop & transcribe cleanly!
     if (useCloudStt && stateRef.current.isRecordingCloudStt && audioEngineRef.current) {
       setIsRecordingCloudStt(false);
       setIsSpeechLive(false);
@@ -776,7 +778,6 @@ export default function App() {
         setIsSpeechLive(true);
       } else {
         ensureSpeechListenerRunning();
-        speechListenerRef.current?.resumeAfterTts();
       }
       return;
     }
@@ -786,35 +787,23 @@ export default function App() {
     }
 
     if (!isMicActive) {
-      await audioEngineRef.current.startMicrophone((metrics) => {
+      const onMetrics = (metrics: { waveform: number[]; noiseDb: number; isTooNoisy: boolean }) => {
         setWaveform(metrics.waveform);
         setNoiseDb(metrics.noiseDb);
-        // CRITICAL: Never cut off the mic while the user is actively talking!
-        if (
-          metrics.isTooNoisy &&
-          !isSpeakingRef.current &&
-          !isUserSpeakingRef.current &&
-          stateRef.current.isNoiseSim
-        ) {
-          noiseCounterRef.current += 1;
-          if (noiseCounterRef.current === 140) {
-            setOrbState('Warning');
-            const nw = getSpokenPromptPair('noiseWarning', stateRef.current.speakers[0].language);
-            vachanSpeak(nw.displayText, stateRef.current.speakers[0].language, {
-              spokenText: nw.spokenText,
-              hint: `High ambient noise (${metrics.noiseDb} dB) — bring phone closer.`,
-            });
-          }
-        } else {
-          noiseCounterRef.current = 0;
-        }
-      });
+      };
+      if (useCloudStt) {
+        await audioEngineRef.current.startMicrophoneForCloudStt(onMetrics);
+      } else {
+        // Zero-key mode: give Web Speech API exclusive OS mic access (no getUserMedia lock!)
+        audioEngineRef.current.startVisualTelemetry(onMetrics);
+      }
       setIsMicActive(true);
     }
 
     if (useCloudStt) {
       speechListenerRef.current?.stop();
       if (vachanState === 'IDLE') {
+        stateRef.current.vachanState = 'LISTENING';
         setVachanState('LISTENING');
         const g = getSpokenPromptPair('greeting', speakers[0].language);
         await vachanSpeak(g.displayText, speakers[0].language, {
@@ -830,21 +819,25 @@ export default function App() {
       return;
     }
 
-    // Zero-key continuous speech recognition (never drops mid-sentence)
-    ensureSpeechListenerRunning();
-
     if (vachanState === 'IDLE') {
+      // Update ref synchronously BEFORE greeting so vachanSpeak hands off cleanly to LISTENING
+      stateRef.current.vachanState = 'LISTENING';
       setVachanState('LISTENING');
       const g = getSpokenPromptPair('greeting', speakers[0].language);
       await vachanSpeak(g.displayText, speakers[0].language, {
         spokenText: g.spokenText,
         hint: isWebSpeechSupported()
-          ? 'Continuous mic live — speak naturally without pausing rush, or use Demo Turns below.'
-          : 'Browser SpeechRecognition unavailable — use the 1-tap Live Voice Demo Turns below.',
+          ? 'Mic live now — speak your deal clearly in Hinglish or English.'
+          : 'Browser SpeechRecognition unavailable — open in Chrome or Edge.',
       });
+      // Start SpeechRecognition cleanly AFTER greeting finishes (zero self-hearing or pause race!)
+      ensureSpeechListenerRunning();
       setOrbState('Listening');
       armSilenceWatchdog();
-    } else if (vachanState === 'SEALED' && sealedContract) {
+      return;
+    }
+
+    if (vachanState === 'SEALED' && sealedContract) {
       const fakeTerms: ContractTerms = {
         ...createEmptyTerms(),
         workScope: sealedContract.workScope,
@@ -859,11 +852,12 @@ export default function App() {
         hint: 'Replaying sealed Spoken Contract aloud.',
       });
       setOrbState('Sealed');
-    } else {
-      setOrbState('Listening');
-      setStatusLine('Listening continuously — speak your next term aloud');
-      speechListenerRef.current?.resumeAfterTts();
+      return;
     }
+
+    ensureSpeechListenerRunning();
+    setOrbState('Listening');
+    setStatusLine('Listening continuously — speak your next term aloud');
   }, [
     armSilenceWatchdog,
     ensureSpeechListenerRunning,

@@ -1,9 +1,10 @@
 import { LanguageCode } from '../types/vachan';
 
 /**
- * Web Audio API Acoustic Engine, Live Noise/SNR Analyzer, 16kHz PCM WAV Encoder
- * (for Wispr Flow / Sarvam Saaras /api/stt), Bulletproof Continuous Speech Listener
- * (zero mid-speech cutouts), and Studio-Quality Neural TTS Playback.
+ * Web Audio API Acoustic Engine, 16kHz PCM WAV Encoder (for Wispr Flow / Sarvam /api/stt),
+ * Bulletproof Continuous Speech Listener (exclusive mic ownership in zero-key mode,
+ * zero getUserMedia/AEC lock conflicts, zero pauseForTts race conditions),
+ * and Studio-Quality Neural TTS Playback.
  */
 
 export interface AudioMetrics {
@@ -203,10 +204,6 @@ export async function speakAloud(
   return fallbackRes;
 }
 
-/**
- * Downsample Float32 PCM chunks to 16kHz 16-bit mono WAV and return Base64 string
- * (Exact format required by Wispr Flow REST API & Sarvam Saaras v4).
- */
 export function encodePcm16kWavBase64(chunks: Float32Array[], sourceSampleRate: number): string {
   const totalSamples = chunks.reduce((sum, c) => sum + c.length, 0);
   const merged = new Float32Array(totalSamples);
@@ -238,8 +235,8 @@ export function encodePcm16kWavBase64(chunks: Float32Array[], sourceSampleRate: 
   writeStr(8, 'WAVE');
   writeStr(12, 'fmt ');
   view.setUint32(16, 16, true);
-  view.setUint16(20, 1, true); // PCM
-  view.setUint16(22, 1, true); // Mono
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
   view.setUint32(24, targetRate, true);
   view.setUint32(28, targetRate * 2, true);
   view.setUint16(32, 2, true);
@@ -261,9 +258,6 @@ export function encodePcm16kWavBase64(chunks: Float32Array[], sourceSampleRate: 
   return btoa(binary);
 }
 
-/**
- * Sends a 16kHz PCM WAV Base64 clip to /api/stt (Wispr Flow REST API or Sarvam Saaras v4).
- */
 export async function transcribeWithCloudStt(
   audioBase64Wav: string,
   lang: LanguageCode,
@@ -300,14 +294,6 @@ export async function transcribeWithCloudStt(
   };
 }
 
-/**
- * Bulletproof Continuous Speech Recognition Manager (Zero-Key Mode)
- * Fixes mid-speech silencing & poor word recognition:
- *  - Defaults Hindi/Hinglish capture to `en-IN` (far cleaner Hinglish & digits in Chrome)
- *  - NEVER flushes mid-sentence on Chrome's internal 6s `onend` restart — accumulates cleanly!
- *  - Uses a 1.85s natural end-of-turn pause window that resets on every syllable
- *  - Clean pause/resume around Vachan's TTS playback so it never hears itself
- */
 interface SpeechRecEventLike {
   resultIndex: number;
   results: ArrayLike<{
@@ -332,6 +318,8 @@ interface SpeechRecInstanceLike {
   abort: () => void;
 }
 
+const QUICK_COMMANDS = /\b(haan|han|yes|manzoor|agree|badlo|change|bhejo|send|nahi|cancel)\b/i;
+
 export class ContinuousSpeechListener {
   private rec: SpeechRecInstanceLike | null = null;
   private shouldListen = false;
@@ -349,7 +337,7 @@ export class ContinuousSpeechListener {
     onCommittedUtterance: (text: string, confidence: number) => void;
     onListeningChange: (active: boolean) => void;
     onActivity: () => void;
-    onPermissionError?: (reason: string) => void;
+    onError?: (reason: string) => void;
   };
 
   constructor(callbacks: ContinuousSpeechListener['callbacks']) {
@@ -357,16 +345,12 @@ export class ContinuousSpeechListener {
   }
 
   setLocale(locale: string) {
-    // Prefer en-IN over hi-IN for mixed Hinglish in Web Speech API (Devanagari is still supported!)
     const effective = locale === 'hi-IN' ? 'en-IN' : locale;
     if (this.currentLocale === effective) return;
     this.currentLocale = effective;
-    if (this.shouldListen && !this.pausedForTts && this.rec) {
-      try {
-        this.rec.stop();
-      } catch {
-        // ignore
-      }
+    if (this.shouldListen && !this.pausedForTts) {
+      this.teardownRec();
+      this.spawnAndStart();
     }
   }
 
@@ -383,43 +367,54 @@ export class ContinuousSpeechListener {
     this.clearTimers();
     this.finalBuffer = '';
     this.callbacks.onInterim('');
-    if (this.rec) {
-      try {
-        this.rec.onend = null;
-        this.rec.stop();
-      } catch {
-        // ignore
-      }
-      this.rec = null;
-    }
-    this.isRunning = false;
+    this.teardownRec();
     this.callbacks.onListeningChange(false);
   }
 
+  /**
+   * Unconditionally tears down any in-flight or starting SpeechRecognition
+   * so TTS playback NEVER collides with recognition or leaves isRunning stuck true.
+   */
   pauseForTts() {
-    if (!this.shouldListen) return;
     this.pausedForTts = true;
     this.clearTimers();
     this.finalBuffer = '';
     this.callbacks.onInterim('');
-    if (this.rec && this.isRunning) {
-      try {
-        this.rec.stop();
-      } catch {
-        // ignore
-      }
-    }
+    this.teardownRec();
+    this.callbacks.onListeningChange(false);
   }
 
   resumeAfterTts() {
     if (!this.shouldListen) return;
     this.pausedForTts = false;
+    this.teardownRec();
     if (this.restartTimer) window.clearTimeout(this.restartTimer);
     this.restartTimer = window.setTimeout(() => {
-      if (this.shouldListen && !this.pausedForTts && !this.isRunning) {
+      if (this.shouldListen && !this.pausedForTts) {
         this.spawnAndStart();
       }
-    }, 160);
+    }, 180);
+  }
+
+  private teardownRec() {
+    const old = this.rec;
+    this.rec = null;
+    this.isRunning = false;
+    if (old) {
+      old.onstart = null;
+      old.onresult = null;
+      old.onerror = null;
+      old.onend = null;
+      try {
+        old.abort();
+      } catch {
+        try {
+          old.stop();
+        } catch {
+          // ignore
+        }
+      }
+    }
   }
 
   private clearTimers() {
@@ -433,7 +428,7 @@ export class ContinuousSpeechListener {
     }
   }
 
-  private scheduleCommit(delayMs = 1850) {
+  private scheduleCommit(delayMs = 1200) {
     if (this.commitTimer) window.clearTimeout(this.commitTimer);
     this.commitTimer = window.setTimeout(() => {
       this.flushBufferNow();
@@ -464,6 +459,7 @@ export class ContinuousSpeechListener {
 
     if (!SpeechRecCtor) {
       this.callbacks.onListeningChange(false);
+      this.callbacks.onError?.('Browser SpeechRecognition not supported — use Chrome or Edge.');
       return;
     }
 
@@ -474,6 +470,14 @@ export class ContinuousSpeechListener {
     rec.maxAlternatives = 1;
 
     rec.onstart = () => {
+      if (this.rec !== rec || this.pausedForTts) {
+        try {
+          rec.abort();
+        } catch {
+          // ignore
+        }
+        return;
+      }
       this.isRunning = true;
       this.callbacks.onListeningChange(true);
     };
@@ -491,7 +495,7 @@ export class ContinuousSpeechListener {
     };
 
     rec.onresult = (event) => {
-      if (this.pausedForTts) return;
+      if (this.pausedForTts || this.rec !== rec) return;
       this.callbacks.onActivity();
 
       let interimChunk = '';
@@ -513,39 +517,46 @@ export class ContinuousSpeechListener {
       const livePreview = `${this.finalBuffer} ${interimChunk}`.trim();
       this.callbacks.onInterim(livePreview);
 
-      // Reset natural pause window on every syllable; commit only after 1.85s of genuine pause
       if (interimChunk.trim().length > 0) {
         if (this.commitTimer) {
           window.clearTimeout(this.commitTimer);
           this.commitTimer = null;
         }
       } else if (this.finalBuffer.length > 0) {
-        this.scheduleCommit(1850);
+        const fastDelay = QUICK_COMMANDS.test(this.finalBuffer) && this.finalBuffer.split(/\s+/).length <= 5 ? 350 : 1200;
+        this.scheduleCommit(fastDelay);
       }
     };
 
     rec.onerror = (ev) => {
+      if (this.rec !== rec) return;
       if (ev.error === 'not-allowed' || ev.error === 'service-not-allowed') {
         this.shouldListen = false;
-        this.isRunning = false;
+        this.teardownRec();
         this.callbacks.onListeningChange(false);
-        this.callbacks.onPermissionError?.('Microphone permission denied. Allow mic access in browser bar.');
+        this.callbacks.onError?.('Microphone blocked — allow mic permission in your browser address bar.');
         return;
       }
-      // For `no-speech`, `aborted`, `network`: NEVER drop — auto-heal in onend!
+      if (ev.error === 'audio-capture') {
+        this.callbacks.onError?.('No active microphone found — check OS default input device.');
+      } else if (ev.error === 'network') {
+        this.callbacks.onError?.('Browser speech service needs internet (Chrome/Edge). Retrying...');
+      }
     };
 
     rec.onend = () => {
+      if (this.rec !== rec) return;
+      this.rec = null;
       this.isRunning = false;
-      // Do NOT prematurely chop finalBuffer here — let scheduleCommit handle end-of-turn cleanly
+
       if (this.finalBuffer.trim().length > 0 && !this.commitTimer && !this.pausedForTts) {
-        this.scheduleCommit(1400);
+        this.scheduleCommit(800);
       }
       if (this.shouldListen && !this.pausedForTts) {
         if (this.restartTimer) window.clearTimeout(this.restartTimer);
         this.restartTimer = window.setTimeout(() => {
           this.spawnAndStart();
-        }, 120);
+        }, 160);
       } else {
         this.callbacks.onListeningChange(false);
       }
@@ -555,8 +566,9 @@ export class ContinuousSpeechListener {
     try {
       rec.start();
     } catch {
+      this.rec = null;
       this.isRunning = false;
-      this.restartTimer = window.setTimeout(() => this.spawnAndStart(), 300);
+      this.restartTimer = window.setTimeout(() => this.spawnAndStart(), 320);
     }
   }
 }
@@ -570,19 +582,54 @@ export class VachanAudioEngine {
   private rafId: number | null = null;
   private simulatedNoiseBoost = 0;
 
-  // Optional 16kHz PCM capture buffer for Wispr Flow / Sarvam Cloud STT
   private scriptNode: ScriptProcessorNode | null = null;
+  private silentGain: GainNode | null = null;
   private pcmChunks: Float32Array[] = [];
   private isCapturingPcm = false;
+  private speechPulseLevel = 0;
 
   setSimulatedNoise(active: boolean) {
     this.simulatedNoiseBoost = active ? 0.82 : 0;
   }
 
-  async startMicrophone(onMetrics: (m: AudioMetrics) => void): Promise<boolean> {
+  pulseVisualActivity(active: boolean) {
+    this.speechPulseLevel = active ? 0.55 : 0;
+  }
+
+  /**
+   * Zero-conflict visual telemetry loop for zero-key Web Speech API mode.
+   * Does NOT lock getUserMedia() so Chrome/Edge SpeechRecognition has exclusive
+   * access to the OS microphone without AEC/device-lock interference.
+   */
+  startVisualTelemetry(onMetrics: (m: AudioMetrics) => void) {
+    if (this.rafId !== null) cancelAnimationFrame(this.rafId);
+    const tick = () => {
+      const base = this.simulatedNoiseBoost > 0 ? 0.78 : this.speechPulseLevel > 0 ? 0.36 : 0.12;
+      const spread = this.simulatedNoiseBoost > 0 ? 0.25 : this.speechPulseLevel > 0 ? 0.42 : 0.12;
+      const waveform = Array.from({ length: 16 }, () =>
+        Math.min(1, base + Math.random() * spread)
+      );
+      const rms = waveform.reduce((a, b) => a + b, 0) / waveform.length;
+      const noiseDb = this.simulatedNoiseBoost > 0 ? 86 : Math.round(34 + rms * 28);
+      onMetrics({
+        rms,
+        noiseDb,
+        isTooNoisy: this.simulatedNoiseBoost > 0.5,
+        waveform,
+      });
+      this.rafId = requestAnimationFrame(tick);
+    };
+    tick();
+  }
+
+  /**
+   * Opens hardware getUserMedia ONLY when Cloud STT (Wispr Flow / Sarvam) needs raw 16kHz PCM WAV.
+   * Routes through a zero-gain node so live mic audio NEVER plays back into speakers.
+   */
+  async startMicrophoneForCloudStt(onMetrics: (m: AudioMetrics) => void): Promise<boolean> {
     try {
       if (!navigator.mediaDevices?.getUserMedia) {
-        this.startSimulatedMetrics(onMetrics);
+        this.startVisualTelemetry(onMetrics);
         return false;
       }
 
@@ -603,19 +650,23 @@ export class VachanAudioEngine {
       this.analyser.fftSize = 64;
       source.connect(this.analyser);
 
-      // Passive PCM tap for optional Wispr Flow / Sarvam 16kHz WAV capture
+      // Silent zero-gain sink prevents acoustic feedback / AEC mic muting
       this.scriptNode = this.audioCtx.createScriptProcessor(4096, 1, 1);
+      this.silentGain = this.audioCtx.createGain();
+      this.silentGain.gain.value = 0;
       this.scriptNode.onaudioprocess = (ev) => {
         if (!this.isCapturingPcm) return;
         const inputData = ev.inputBuffer.getChannelData(0);
         this.pcmChunks.push(new Float32Array(inputData));
       };
       source.connect(this.scriptNode);
-      this.scriptNode.connect(this.audioCtx.destination);
+      this.scriptNode.connect(this.silentGain);
+      this.silentGain.connect(this.audioCtx.destination);
 
       const bufferLength = this.analyser.frequencyBinCount;
       const dataArray = new Uint8Array(bufferLength);
 
+      if (this.rafId !== null) cancelAnimationFrame(this.rafId);
       const tick = () => {
         if (!this.analyser) return;
         this.analyser.getByteFrequencyData(dataArray);
@@ -640,7 +691,7 @@ export class VachanAudioEngine {
       tick();
       return true;
     } catch {
-      this.startSimulatedMetrics(onMetrics);
+      this.startVisualTelemetry(onMetrics);
       return false;
     }
   }
@@ -656,29 +707,6 @@ export class VachanAudioEngine {
     const b64 = encodePcm16kWavBase64(this.pcmChunks, this.audioCtx.sampleRate);
     this.pcmChunks = [];
     return b64;
-  }
-
-  isPcmCapturing(): boolean {
-    return this.isCapturingPcm;
-  }
-
-  private startSimulatedMetrics(onMetrics: (m: AudioMetrics) => void) {
-    const tick = () => {
-      const base = this.simulatedNoiseBoost > 0 ? 0.78 : 0.14;
-      const waveform = Array.from({ length: 16 }, () =>
-        Math.min(1, base + Math.random() * (this.simulatedNoiseBoost > 0 ? 0.25 : 0.18))
-      );
-      const rms = waveform.reduce((a, b) => a + b, 0) / waveform.length;
-      const noiseDb = Math.round(34 + rms * 56);
-      onMetrics({
-        rms,
-        noiseDb,
-        isTooNoisy: noiseDb >= 88 || this.simulatedNoiseBoost > 0.5,
-        waveform,
-      });
-      this.rafId = requestAnimationFrame(tick);
-    };
-    tick();
   }
 
   startRecordingConsentClip() {
@@ -714,6 +742,7 @@ export class VachanAudioEngine {
   stopMicrophone() {
     this.isCapturingPcm = false;
     this.pcmChunks = [];
+    this.speechPulseLevel = 0;
     if (this.rafId !== null) cancelAnimationFrame(this.rafId);
     this.rafId = null;
     if (this.scriptNode) {
@@ -723,6 +752,14 @@ export class VachanAudioEngine {
         // ignore
       }
       this.scriptNode = null;
+    }
+    if (this.silentGain) {
+      try {
+        this.silentGain.disconnect();
+      } catch {
+        // ignore
+      }
+      this.silentGain = null;
     }
     if (this.mediaRecorder && this.mediaRecorder.state !== 'inactive') {
       try {
