@@ -10,13 +10,8 @@ const app = express();
 const PORT = Number(process.env.PORT) || 3000;
 const distDir = path.resolve(__dirname, '../dist');
 
-app.use(express.json({ limit: '5mb' }));
+app.use(express.json({ limit: '12mb' }));
 
-/**
- * Natural Indian Neural Voice Mapping (Zero-Key Edge Neural Voices)
- * Uses native Devanagari / Tamil / Marathi / Telugu / Bengali / Kannada scripts
- * for authentic Indian pronunciation and natural cadence.
- */
 const NEURAL_VOICE_MAP = {
   female: {
     hi: 'hi-IN-SwaraNeural',
@@ -38,7 +33,23 @@ const NEURAL_VOICE_MAP = {
   },
 };
 
-// Lightweight in-memory LRU cache (max 60 audio buffers) for 0ms repeat latency
+const VACHAN_DICTIONARY = [
+  'Vachan',
+  'plywood',
+  'hardware',
+  'polish',
+  'advance',
+  'tareekh',
+  'hazaar',
+  'lakh',
+  'udhaar',
+  'manzoor',
+  'badlo',
+  'bhejo',
+  'malik',
+  'thekedar',
+];
+
 const ttsCache = new Map();
 const MAX_CACHE_ENTRIES = 60;
 
@@ -50,8 +61,14 @@ function setCache(key, value) {
   ttsCache.set(key, value);
 }
 
+function getCleanEnv(name) {
+  const val = process.env[name];
+  if (!val || val.includes('your_optional')) return '';
+  return val.trim();
+}
+
 async function synthesizeWithElevenLabs(text, apiKey, voiceId) {
-  const chosenVoice = voiceId || process.env.ELEVENLABS_VOICE_ID || 'pNInz6obpgDQGcFmaJgB';
+  const chosenVoice = voiceId || getCleanEnv('ELEVENLABS_VOICE_ID') || 'pNInz6obpgDQGcFmaJgB';
   const resp = await fetch(`https://api.elevenlabs.io/v1/text-to-speech/${chosenVoice}`, {
     method: 'POST',
     headers: {
@@ -99,8 +116,68 @@ async function synthesizeWithNeuralIndianEdge(text, lang = 'hi', gender = 'femal
 }
 
 /**
- * Health check endpoint for Docker & deployment monitors.
+ * Wispr Flow Voice Interface REST API (16kHz PCM WAV Base64 -> polished text)
  */
+async function transcribeWithWisprFlow(audioBase64Wav, apiKey, languages = ['hi', 'en']) {
+  const resp = await fetch('https://platform-api.wisprflow.ai/api/v1/dash/api', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      audio: audioBase64Wav,
+      languages,
+      context: {
+        dictionary_context: VACHAN_DICTIONARY,
+      },
+    }),
+  });
+
+  if (!resp.ok) {
+    const errText = await resp.text().catch(() => '');
+    throw new Error(`Wispr Flow HTTP ${resp.status}: ${errText.slice(0, 120)}`);
+  }
+
+  const data = await resp.json();
+  return {
+    text: data.text || '',
+    detectedLanguage: data.detected_language || languages[0] || 'hi',
+    provider: 'wispr-flow',
+  };
+}
+
+/**
+ * Sarvam AI Saaras v4 REST API (Indian Hinglish/regional codemix ASR)
+ */
+async function transcribeWithSarvam(audioBase64Wav, apiKey) {
+  const wavBuf = Buffer.from(audioBase64Wav, 'base64');
+  const form = new FormData();
+  form.append('file', new Blob([wavBuf], { type: 'audio/wav' }), 'speech.wav');
+  form.append('model', 'saaras:v4');
+  form.append('mode', 'codemix');
+
+  const resp = await fetch('https://api.sarvam.ai/speech-to-text', {
+    method: 'POST',
+    headers: {
+      'api-subscription-key': apiKey,
+    },
+    body: form,
+  });
+
+  if (!resp.ok) {
+    const errText = await resp.text().catch(() => '');
+    throw new Error(`Sarvam HTTP ${resp.status}: ${errText.slice(0, 120)}`);
+  }
+
+  const data = await resp.json();
+  return {
+    text: data.transcript || '',
+    detectedLanguage: (data.language_code || 'hi-IN').slice(0, 2),
+    provider: 'sarvam-saaras',
+  };
+}
+
 app.get('/api/health', (_req, res) => {
   res.json({
     status: 'ok',
@@ -109,53 +186,80 @@ app.get('/api/health', (_req, res) => {
   });
 });
 
-/**
- * Reports optional cloud AI key availability.
- * Vachan's full core voice flow + Neural Indian TTS runs 100% with ZERO secret keys.
- */
 app.get('/api/config', (_req, res) => {
-  const hasElevenLabs = Boolean(
-    process.env.ELEVENLABS_API_KEY && !process.env.ELEVENLABS_API_KEY.includes('your_optional')
-  );
-  const hasSarvam = Boolean(
-    process.env.SARVAM_API_KEY && !process.env.SARVAM_API_KEY.includes('your_optional')
-  );
-  const hasOpenAI = Boolean(
-    process.env.OPENAI_API_KEY && !process.env.OPENAI_API_KEY.includes('your_optional')
-  );
-  const hasGemini = Boolean(
-    process.env.GEMINI_API_KEY && !process.env.GEMINI_API_KEY.includes('your_optional')
-  );
+  const hasWispr = Boolean(getCleanEnv('WISPR_FLOW_API_KEY'));
+  const hasSarvam = Boolean(getCleanEnv('SARVAM_API_KEY'));
+  const hasElevenLabs = Boolean(getCleanEnv('ELEVENLABS_API_KEY'));
+  const hasOpenAI = Boolean(getCleanEnv('OPENAI_API_KEY'));
+  const hasGemini = Boolean(getCleanEnv('GEMINI_API_KEY'));
 
   res.json({
     mode: hasElevenLabs ? 'elevenlabs-neural' : 'zero-key-neural-indian',
     ttsProvider: hasElevenLabs ? 'elevenlabs' : 'neural-indian-edge',
-    cloudAiConfigured: hasElevenLabs || hasSarvam || hasOpenAI || hasGemini,
+    sttProvider: hasWispr ? 'wispr-flow' : hasSarvam ? 'sarvam-saaras' : 'browser-continuous-local',
+    cloudAiConfigured: hasWispr || hasSarvam || hasElevenLabs || hasOpenAI || hasGemini,
     providers: {
-      elevenlabs: hasElevenLabs ? 'configured' : 'key not set (using zero-key Neural Indian TTS)',
+      wisprFlow: hasWispr ? 'configured' : 'key not set (using continuous zero-key Indian ASR)',
       sarvam: hasSarvam ? 'configured' : 'key not set',
+      elevenlabs: hasElevenLabs ? 'configured' : 'key not set (using zero-key Neural Indian TTS)',
       openai: hasOpenAI ? 'configured' : 'key not set',
       gemini: hasGemini ? 'configured' : 'key not set',
     },
-    message: hasElevenLabs
-      ? 'ElevenLabs Multilingual v2 active.'
-      : 'ElevenLabs key not set — running studio-quality zero-key Neural Indian voices (Swara / Madhur / Pallavi / Neerja).',
+    message: hasWispr
+      ? 'Wispr Flow Voice Interface API active for STT.'
+      : 'No secret keys required — running zero-key Neural Indian TTS + continuous Indian ASR (Wispr Flow / Sarvam / ElevenLabs supported via optional keys).',
   });
 });
 
 /**
- * Studio-Quality Neural TTS Endpoint
- * Priority 1: ElevenLabs Multilingual v2 (if API key provided via env or optional header)
- * Priority 2: Zero-Key Neural Indian Voices (hi-IN-SwaraNeural, hi-IN-MadhurNeural, ta-IN-PallaviNeural, etc.)
+ * Cloud Speech-to-Text Endpoint (Wispr Flow API -> Sarvam Saaras v4 -> Graceful Zero-Key Status)
  */
+app.post('/api/stt', async (req, res) => {
+  try {
+    const { audioBase64Wav, languages = ['hi', 'en'] } = req.body || {};
+    if (!audioBase64Wav || typeof audioBase64Wav !== 'string') {
+      return res.status(400).json({ usedCloud: false, error: 'Missing 16kHz WAV base64 audio' });
+    }
+
+    const headerWispr = typeof req.headers['x-wispr-key'] === 'string' ? req.headers['x-wispr-key'].trim() : '';
+    const headerSarvam = typeof req.headers['x-sarvam-key'] === 'string' ? req.headers['x-sarvam-key'].trim() : '';
+    const activeWisprKey = headerWispr || getCleanEnv('WISPR_FLOW_API_KEY');
+    const activeSarvamKey = headerSarvam || getCleanEnv('SARVAM_API_KEY');
+
+    if (activeWisprKey) {
+      try {
+        const result = await transcribeWithWisprFlow(audioBase64Wav, activeWisprKey, languages);
+        return res.json({ usedCloud: true, ...result });
+      } catch (err) {
+        console.warn('Wispr Flow STT error:', err.message);
+        if (!activeSarvamKey) {
+          return res.status(502).json({ usedCloud: false, error: err.message });
+        }
+      }
+    }
+
+    if (activeSarvamKey) {
+      try {
+        const result = await transcribeWithSarvam(audioBase64Wav, activeSarvamKey);
+        return res.json({ usedCloud: true, ...result });
+      } catch (err) {
+        console.warn('Sarvam STT error:', err.message);
+        return res.status(502).json({ usedCloud: false, error: err.message });
+      }
+    }
+
+    return res.status(200).json({
+      usedCloud: false,
+      message: 'STT key not set — running zero-key continuous Indian Speech Recognition.',
+    });
+  } catch (err) {
+    return res.status(500).json({ usedCloud: false, error: err.message });
+  }
+});
+
 app.post('/api/tts', async (req, res) => {
   try {
-    const {
-      text,
-      lang = 'hi',
-      gender = 'female',
-      elevenLabsVoiceId,
-    } = req.body || {};
+    const { text, lang = 'hi', gender = 'female', elevenLabsVoiceId } = req.body || {};
 
     if (!text || typeof text !== 'string' || text.trim().length === 0) {
       return res.status(400).json({ error: 'Missing text for TTS' });
@@ -163,12 +267,8 @@ app.post('/api/tts', async (req, res) => {
 
     const cleanText = text.trim().slice(0, 700);
     const headerElevenKey = req.headers['x-elevenlabs-key'];
-    const envElevenKey =
-      process.env.ELEVENLABS_API_KEY && !process.env.ELEVENLABS_API_KEY.includes('your_optional')
-        ? process.env.ELEVENLABS_API_KEY
-        : '';
     const activeElevenKey =
-      (typeof headerElevenKey === 'string' && headerElevenKey.trim()) || envElevenKey;
+      (typeof headerElevenKey === 'string' && headerElevenKey.trim()) || getCleanEnv('ELEVENLABS_API_KEY');
 
     const cacheKey = `${activeElevenKey ? 'el' : 'edge'}|${gender}|${lang}|${elevenLabsVoiceId || ''}|${cleanText}`;
     const cached = ttsCache.get(cacheKey);
@@ -179,7 +279,6 @@ app.post('/api/tts', async (req, res) => {
       return res.send(cached.buffer);
     }
 
-    // Priority 1: ElevenLabs Multilingual v2 (when user supplies a key)
     if (activeElevenKey) {
       try {
         const elBuffer = await synthesizeWithElevenLabs(cleanText, activeElevenKey, elevenLabsVoiceId);
@@ -193,7 +292,6 @@ app.post('/api/tts', async (req, res) => {
       }
     }
 
-    // Priority 2: Zero-Key Neural Indian Voice (Swara / Madhur / Neerja / Pallavi / Aarohi)
     const { buffer, voiceName } = await synthesizeWithNeuralIndianEdge(cleanText, lang, gender);
     setCache(cacheKey, { buffer, provider: 'neural-indian', voice: voiceName });
     res.setHeader('Content-Type', 'audio/mpeg');
@@ -208,17 +306,8 @@ app.post('/api/tts', async (req, res) => {
   }
 });
 
-/**
- * Optional cloud LLM enhancement stub — gracefully returns a clear "key not set"
- * message if invoked without keys, honoring hackathon zero-key rules.
- */
 app.post('/api/cloud-enhance', (req, res) => {
-  const hasAnyKey = Boolean(
-    (process.env.SARVAM_API_KEY && !process.env.SARVAM_API_KEY.includes('your_optional')) ||
-      (process.env.OPENAI_API_KEY && !process.env.OPENAI_API_KEY.includes('your_optional')) ||
-      (process.env.GEMINI_API_KEY && !process.env.GEMINI_API_KEY.includes('your_optional'))
-  );
-
+  const hasAnyKey = Boolean(getCleanEnv('SARVAM_API_KEY') || getCleanEnv('OPENAI_API_KEY') || getCleanEnv('GEMINI_API_KEY'));
   if (!hasAnyKey) {
     return res.status(200).json({
       usedCloud: false,
@@ -226,17 +315,10 @@ app.post('/api/cloud-enhance', (req, res) => {
       input: req.body?.text || '',
     });
   }
-
-  return res.status(200).json({
-    usedCloud: true,
-    message: 'Cloud key configured.',
-  });
+  return res.status(200).json({ usedCloud: true, message: 'Cloud key configured.' });
 });
 
-// Serve static production Webpack build
 app.use(express.static(distDir));
-
-// SPA fallback route
 app.get('*', (_req, res) => {
   res.sendFile(path.join(distDir, 'index.html'));
 });

@@ -49,6 +49,7 @@ import {
   isWebSpeechSupported,
   speakAloud,
   stopSpeakingNow,
+  transcribeWithCloudStt,
   TtsConfig,
   VachanAudioEngine,
   VoiceGender,
@@ -104,16 +105,21 @@ export default function App() {
   const [engineBadge, setEngineBadge] = useState('Neural Indian Voice · Swara');
   const [consentTurnIndex, setConsentTurnIndex] = useState<0 | 1>(0);
 
-  // Voice Settings (Natural Female/Male Neural Indian + Optional ElevenLabs Key)
+  // Voice Settings (Natural Female/Male Neural Indian + Optional ElevenLabs / Wispr Flow / Sarvam Keys)
   const [voiceSettingsOpen, setVoiceSettingsOpen] = useState(false);
   const [voiceGender, setVoiceGender] = useState<VoiceGender>('female');
   const [elevenLabsKey, setElevenLabsKey] = useState('');
   const [elevenLabsVoiceId, setElevenLabsVoiceId] = useState('pNInz6obpgDQGcFmaJgB');
+  const [wisprFlowKey, setWisprFlowKey] = useState('');
+  const [sarvamKey, setSarvamKey] = useState('');
+  const [serverHasCloudStt, setServerHasCloudStt] = useState(false);
+  const [isRecordingCloudStt, setIsRecordingCloudStt] = useState(false);
 
   const audioEngineRef = useRef<VachanAudioEngine | null>(null);
   const speechListenerRef = useRef<ContinuousSpeechListener | null>(null);
   const silenceTimerRef = useRef<number | null>(null);
   const isSpeakingRef = useRef<boolean>(false);
+  const isUserSpeakingRef = useRef<boolean>(false);
   const noiseCounterRef = useRef<number>(0);
 
   const stateRef = useRef({
@@ -130,6 +136,10 @@ export default function App() {
     voiceGender,
     elevenLabsKey,
     elevenLabsVoiceId,
+    wisprFlowKey,
+    sarvamKey,
+    serverHasCloudStt,
+    isRecordingCloudStt,
   });
   stateRef.current = {
     vachanState,
@@ -145,6 +155,10 @@ export default function App() {
     voiceGender,
     elevenLabsKey,
     elevenLabsVoiceId,
+    wisprFlowKey,
+    sarvamKey,
+    serverHasCloudStt,
+    isRecordingCloudStt,
   };
 
   useEffect(() => {
@@ -152,8 +166,13 @@ export default function App() {
     fetch('/api/config')
       .then((r) => r.json())
       .then((data) => {
+        if (data?.sttProvider === 'wispr-flow' || data?.sttProvider === 'sarvam-saaras') {
+          setServerHasCloudStt(true);
+        }
         if (data?.ttsProvider === 'elevenlabs') {
           setEngineBadge('ElevenLabs Multilingual v2');
+        } else if (data?.sttProvider === 'wispr-flow') {
+          setEngineBadge('Wispr Flow STT · Neural Voice');
         } else {
           setEngineBadge('Neural Indian Voice · Swara (Zero-Key)');
         }
@@ -666,11 +685,14 @@ export default function App() {
       speechListenerRef.current = new ContinuousSpeechListener({
         onInterim: (liveText) => {
           setInterimText(liveText);
+          isUserSpeakingRef.current = Boolean(liveText.trim());
           if (liveText.trim()) {
             clearSilenceTimer();
+            noiseCounterRef.current = 0;
           }
         },
         onCommittedUtterance: (text, confidence) => {
+          isUserSpeakingRef.current = false;
           setInterimText('');
           processRef.current({
             text,
@@ -682,7 +704,9 @@ export default function App() {
           setIsSpeechLive(active);
         },
         onActivity: () => {
+          isUserSpeakingRef.current = true;
           clearSilenceTimer();
+          noiseCounterRef.current = 0;
         },
         onPermissionError: (reason) => {
           setStatusLine(reason);
@@ -697,16 +721,63 @@ export default function App() {
     speechListenerRef.current.start(SUPPORTED_LANGUAGES[activeLang].speechLocale);
   }, [clearSilenceTimer]);
 
-  // Start / Interrupt Voice Orb
+  // Start / Interrupt Voice Orb (supports both Zero-Key Continuous ASR & Wispr Flow / Sarvam 16kHz WAV STT)
   const startVoiceSession = useCallback(async () => {
+    const useCloudStt = Boolean(
+      stateRef.current.wisprFlowKey.trim() ||
+        stateRef.current.sarvamKey.trim() ||
+        stateRef.current.serverHasCloudStt
+    );
+
+    // If currently recording a Wispr Flow / Sarvam 16kHz WAV turn -> stop & transcribe cleanly!
+    if (useCloudStt && stateRef.current.isRecordingCloudStt && audioEngineRef.current) {
+      setIsRecordingCloudStt(false);
+      setIsSpeechLive(false);
+      setOrbState('Thinking');
+      setStatusLine('Transcribing with Wispr Flow / Cloud Indian ASR...');
+      const wavB64 = audioEngineRef.current.stopPcmCaptureAndEncodeWav();
+      if (wavB64) {
+        const activeLang =
+          stateRef.current.activeSpeakerSlot === 'speaker1'
+            ? stateRef.current.speakers[0].language
+            : stateRef.current.speakers[1].language;
+        const result = await transcribeWithCloudStt(wavB64, activeLang, {
+          wisprFlowKey: stateRef.current.wisprFlowKey,
+          sarvamKey: stateRef.current.sarvamKey,
+        });
+        if (result && result.text) {
+          setEngineBadge(
+            result.provider === 'wispr-flow'
+              ? 'Wispr Flow API · Neural Voice'
+              : 'Sarvam Saaras · Neural Voice'
+          );
+          await processRef.current({
+            text: result.text,
+            confidence: 0.96,
+            speaker: stateRef.current.activeSpeakerSlot,
+          });
+          return;
+        }
+      }
+      setOrbState('Listening');
+      setStatusLine('Could not hear speech — tap orb and try again');
+      return;
+    }
+
     // If Vachan is speaking right now -> INSTANT 200ms BARGE-IN!
     if (isSpeakingRef.current) {
       stopSpeakingNow();
       isSpeakingRef.current = false;
       setOrbState('Listening');
       setStatusLine('Listening — go ahead, speak your terms');
-      ensureSpeechListenerRunning();
-      speechListenerRef.current?.resumeAfterTts();
+      if (useCloudStt && audioEngineRef.current) {
+        audioEngineRef.current.startPcmCapture();
+        setIsRecordingCloudStt(true);
+        setIsSpeechLive(true);
+      } else {
+        ensureSpeechListenerRunning();
+        speechListenerRef.current?.resumeAfterTts();
+      }
       return;
     }
 
@@ -718,9 +789,15 @@ export default function App() {
       await audioEngineRef.current.startMicrophone((metrics) => {
         setWaveform(metrics.waveform);
         setNoiseDb(metrics.noiseDb);
-        if (metrics.isTooNoisy && !isSpeakingRef.current) {
+        // CRITICAL: Never cut off the mic while the user is actively talking!
+        if (
+          metrics.isTooNoisy &&
+          !isSpeakingRef.current &&
+          !isUserSpeakingRef.current &&
+          stateRef.current.isNoiseSim
+        ) {
           noiseCounterRef.current += 1;
-          if (noiseCounterRef.current === 110) {
+          if (noiseCounterRef.current === 140) {
             setOrbState('Warning');
             const nw = getSpokenPromptPair('noiseWarning', stateRef.current.speakers[0].language);
             vachanSpeak(nw.displayText, stateRef.current.speakers[0].language, {
@@ -735,7 +812,25 @@ export default function App() {
       setIsMicActive(true);
     }
 
-    // Always ensure continuous recognition is armed
+    if (useCloudStt) {
+      speechListenerRef.current?.stop();
+      if (vachanState === 'IDLE') {
+        setVachanState('LISTENING');
+        const g = getSpokenPromptPair('greeting', speakers[0].language);
+        await vachanSpeak(g.displayText, speakers[0].language, {
+          spokenText: g.spokenText,
+          hint: 'Wispr Flow / Cloud STT armed — speak your full sentence, then tap orb to send.',
+        });
+      }
+      audioEngineRef.current.startPcmCapture();
+      setIsRecordingCloudStt(true);
+      setIsSpeechLive(true);
+      setOrbState('Listening');
+      setStatusLine('Recording 16kHz audio — speak freely, then tap orb to transcribe');
+      return;
+    }
+
+    // Zero-key continuous speech recognition (never drops mid-sentence)
     ensureSpeechListenerRunning();
 
     if (vachanState === 'IDLE') {
@@ -960,7 +1055,23 @@ export default function App() {
                 </button>
               </div>
               <div className="elevenlabs-optional">
-                <label htmlFor="el-key">Optional ElevenLabs API Key (uses Multilingual v2 if provided):</label>
+                <label htmlFor="wf-key">Optional Wispr Flow API Key (16kHz WAV REST STT):</label>
+                <input
+                  id="wf-key"
+                  type="password"
+                  placeholder="Leave blank for upgraded zero-key continuous Indian ASR"
+                  value={wisprFlowKey}
+                  onChange={(e) => setWisprFlowKey(e.target.value)}
+                />
+                <label htmlFor="sv-key">Optional Sarvam Saaras v4 Key (Indian Code-Mix STT):</label>
+                <input
+                  id="sv-key"
+                  type="password"
+                  placeholder="Leave blank for zero-key mode"
+                  value={sarvamKey}
+                  onChange={(e) => setSarvamKey(e.target.value)}
+                />
+                <label htmlFor="el-key">Optional ElevenLabs API Key (Multilingual v2 TTS):</label>
                 <input
                   id="el-key"
                   type="password"

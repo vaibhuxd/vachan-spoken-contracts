@@ -1,10 +1,9 @@
 import { LanguageCode } from '../types/vachan';
 
 /**
- * Web Audio API Acoustic Engine, Live Noise/SNR Analyzer, MediaRecorder Consent Capture,
- * Bulletproof Continuous Speech Listener (interim captions + auto-heal + pause buffering),
- * and Studio-Quality Neural TTS Playback (ElevenLabs -> Zero-Key Neural Indian -> Browser Fallback)
- * with instant 200ms barge-in.
+ * Web Audio API Acoustic Engine, Live Noise/SNR Analyzer, 16kHz PCM WAV Encoder
+ * (for Wispr Flow / Sarvam Saaras /api/stt), Bulletproof Continuous Speech Listener
+ * (zero mid-speech cutouts), and Studio-Quality Neural TTS Playback.
  */
 
 export interface AudioMetrics {
@@ -20,6 +19,11 @@ export interface TtsConfig {
   gender: VoiceGender;
   elevenLabsKey?: string;
   elevenLabsVoiceId?: string;
+}
+
+export interface SttConfig {
+  wisprFlowKey?: string;
+  sarvamKey?: string;
 }
 
 export interface TtsPlaybackResult {
@@ -95,11 +99,6 @@ function speakWithBrowserFallback(text: string, lang: LanguageCode): Promise<Tts
   });
 }
 
-/**
- * Primary Neural Speech Playback:
- * Calls POST /api/tts (ElevenLabs Multilingual v2 if key set -> Zero-Key Neural Indian Voices)
- * and plays crisp studio MP3 audio. Falls back gracefully to browser synthesis only if offline.
- */
 export async function speakAloud(
   spokenText: string,
   lang: LanguageCode,
@@ -121,7 +120,6 @@ export async function speakAloud(
     return res;
   }
 
-  // Try neural server TTS unless explicitly simulating offline mode
   if (!options.offline) {
     try {
       const controller = new AbortController();
@@ -192,7 +190,6 @@ export async function speakAloud(
         return meta;
       }
     } catch {
-      // Aborted by barge-in or network unavailable -> fall through cleanly
       if (activeAbortController?.signal.aborted) {
         options.onEnd?.();
         return { provider: 'neural-indian', voiceName: 'Interrupted' };
@@ -200,7 +197,6 @@ export async function speakAloud(
     }
   }
 
-  // Offline / fallback path
   options.onStart?.({ provider: 'browser-fallback', voiceName: 'Offline Browser Voice' });
   const fallbackRes = await speakWithBrowserFallback(spokenText, lang);
   options.onEnd?.();
@@ -208,12 +204,109 @@ export async function speakAloud(
 }
 
 /**
- * Bulletproof Continuous Speech Recognition Manager
- * Fixes mid-sentence cutoffs and silent drops:
- *  - interimResults = true for real-time captions + activity keepalive
- *  - 1.3s smart breathing-pause accumulator so natural pauses don't chop sentences
- *  - Clean pause/resume around TTS audio so Vachan never hears itself or dies after speaking
- *  - Auto-heals on Chrome's `no-speech` / `aborted` / `onend` events
+ * Downsample Float32 PCM chunks to 16kHz 16-bit mono WAV and return Base64 string
+ * (Exact format required by Wispr Flow REST API & Sarvam Saaras v4).
+ */
+export function encodePcm16kWavBase64(chunks: Float32Array[], sourceSampleRate: number): string {
+  const totalSamples = chunks.reduce((sum, c) => sum + c.length, 0);
+  const merged = new Float32Array(totalSamples);
+  let offset = 0;
+  for (const c of chunks) {
+    merged.set(c, offset);
+    offset += c.length;
+  }
+
+  const targetRate = 16000;
+  const ratio = sourceSampleRate / targetRate;
+  const outLength = Math.max(1, Math.floor(merged.length / ratio));
+  const pcm16 = new Int16Array(outLength);
+
+  for (let i = 0; i < outLength; i++) {
+    const srcIdx = Math.min(merged.length - 1, Math.floor(i * ratio));
+    const clamped = Math.max(-1, Math.min(1, merged[srcIdx]));
+    pcm16[i] = clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff;
+  }
+
+  const buffer = new ArrayBuffer(44 + pcm16.length * 2);
+  const view = new DataView(buffer);
+  const writeStr = (pos: number, s: string) => {
+    for (let i = 0; i < s.length; i++) view.setUint8(pos + i, s.charCodeAt(i));
+  };
+
+  writeStr(0, 'RIFF');
+  view.setUint32(4, 36 + pcm16.length * 2, true);
+  writeStr(8, 'WAVE');
+  writeStr(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true); // PCM
+  view.setUint16(22, 1, true); // Mono
+  view.setUint32(24, targetRate, true);
+  view.setUint32(28, targetRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeStr(36, 'data');
+  view.setUint32(40, pcm16.length * 2, true);
+
+  let dataPos = 44;
+  for (let i = 0; i < pcm16.length; i++, dataPos += 2) {
+    view.setInt16(dataPos, pcm16[i], true);
+  }
+
+  const bytes = new Uint8Array(buffer);
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
+/**
+ * Sends a 16kHz PCM WAV Base64 clip to /api/stt (Wispr Flow REST API or Sarvam Saaras v4).
+ */
+export async function transcribeWithCloudStt(
+  audioBase64Wav: string,
+  lang: LanguageCode,
+  sttConfig: SttConfig
+): Promise<{ text: string; provider: string; detectedLanguage?: string } | null> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (sttConfig.wisprFlowKey?.trim()) {
+    headers['x-wispr-key'] = sttConfig.wisprFlowKey.trim();
+  }
+  if (sttConfig.sarvamKey?.trim()) {
+    headers['x-sarvam-key'] = sttConfig.sarvamKey.trim();
+  }
+
+  const resp = await fetch('/api/stt', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      audioBase64Wav,
+      languages: [lang, 'en'],
+    }),
+  });
+  if (!resp.ok) return null;
+  const data = (await resp.json()) as {
+    usedCloud?: boolean;
+    text?: string;
+    provider?: string;
+    detectedLanguage?: string;
+  };
+  if (!data.usedCloud || !data.text?.trim()) return null;
+  return {
+    text: data.text.trim(),
+    provider: data.provider || 'cloud-stt',
+    detectedLanguage: data.detectedLanguage,
+  };
+}
+
+/**
+ * Bulletproof Continuous Speech Recognition Manager (Zero-Key Mode)
+ * Fixes mid-speech silencing & poor word recognition:
+ *  - Defaults Hindi/Hinglish capture to `en-IN` (far cleaner Hinglish & digits in Chrome)
+ *  - NEVER flushes mid-sentence on Chrome's internal 6s `onend` restart — accumulates cleanly!
+ *  - Uses a 1.85s natural end-of-turn pause window that resets on every syllable
+ *  - Clean pause/resume around Vachan's TTS playback so it never hears itself
  */
 interface SpeechRecEventLike {
   resultIndex: number;
@@ -244,7 +337,7 @@ export class ContinuousSpeechListener {
   private shouldListen = false;
   private pausedForTts = false;
   private isRunning = false;
-  private currentLocale = 'hi-IN';
+  private currentLocale = 'en-IN';
 
   private finalBuffer = '';
   private bestConfidence = 0.92;
@@ -264,11 +357,13 @@ export class ContinuousSpeechListener {
   }
 
   setLocale(locale: string) {
-    if (this.currentLocale === locale) return;
-    this.currentLocale = locale;
+    // Prefer en-IN over hi-IN for mixed Hinglish in Web Speech API (Devanagari is still supported!)
+    const effective = locale === 'hi-IN' ? 'en-IN' : locale;
+    if (this.currentLocale === effective) return;
+    this.currentLocale = effective;
     if (this.shouldListen && !this.pausedForTts && this.rec) {
       try {
-        this.rec.stop(); // onend will cleanly restart with new locale
+        this.rec.stop();
       } catch {
         // ignore
       }
@@ -276,7 +371,7 @@ export class ContinuousSpeechListener {
   }
 
   start(locale?: string) {
-    if (locale) this.currentLocale = locale;
+    if (locale) this.currentLocale = locale === 'hi-IN' ? 'en-IN' : locale;
     this.shouldListen = true;
     this.pausedForTts = false;
     this.spawnAndStart();
@@ -324,7 +419,7 @@ export class ContinuousSpeechListener {
       if (this.shouldListen && !this.pausedForTts && !this.isRunning) {
         this.spawnAndStart();
       }
-    }, 180);
+    }, 160);
   }
 
   private clearTimers() {
@@ -336,6 +431,13 @@ export class ContinuousSpeechListener {
       window.clearTimeout(this.restartTimer);
       this.restartTimer = null;
     }
+  }
+
+  private scheduleCommit(delayMs = 1850) {
+    if (this.commitTimer) window.clearTimeout(this.commitTimer);
+    this.commitTimer = window.setTimeout(() => {
+      this.flushBufferNow();
+    }, delayMs);
   }
 
   private flushBufferNow() {
@@ -378,6 +480,10 @@ export class ContinuousSpeechListener {
 
     rec.onspeechstart = () => {
       this.callbacks.onActivity();
+      if (this.commitTimer) {
+        window.clearTimeout(this.commitTimer);
+        this.commitTimer = null;
+      }
     };
 
     rec.onsoundstart = () => {
@@ -407,12 +513,14 @@ export class ContinuousSpeechListener {
       const livePreview = `${this.finalBuffer} ${interimChunk}`.trim();
       this.callbacks.onInterim(livePreview);
 
-      // Reset the 1.3s natural-breath commit timer whenever new words arrive
-      if (this.commitTimer) window.clearTimeout(this.commitTimer);
-      if (this.finalBuffer.length > 0 && interimChunk.trim().length === 0) {
-        this.commitTimer = window.setTimeout(() => {
-          this.flushBufferNow();
-        }, 1250);
+      // Reset natural pause window on every syllable; commit only after 1.85s of genuine pause
+      if (interimChunk.trim().length > 0) {
+        if (this.commitTimer) {
+          window.clearTimeout(this.commitTimer);
+          this.commitTimer = null;
+        }
+      } else if (this.finalBuffer.length > 0) {
+        this.scheduleCommit(1850);
       }
     };
 
@@ -424,20 +532,20 @@ export class ContinuousSpeechListener {
         this.callbacks.onPermissionError?.('Microphone permission denied. Allow mic access in browser bar.');
         return;
       }
-      // For `no-speech`, `aborted`, `network`: NEVER die — let onend auto-heal!
+      // For `no-speech`, `aborted`, `network`: NEVER drop — auto-heal in onend!
     };
 
     rec.onend = () => {
       this.isRunning = false;
-      // Flush any buffered speech if browser ended the turn cleanly
-      if (this.finalBuffer.trim().length > 0 && !this.pausedForTts) {
-        this.flushBufferNow();
+      // Do NOT prematurely chop finalBuffer here — let scheduleCommit handle end-of-turn cleanly
+      if (this.finalBuffer.trim().length > 0 && !this.commitTimer && !this.pausedForTts) {
+        this.scheduleCommit(1400);
       }
       if (this.shouldListen && !this.pausedForTts) {
         if (this.restartTimer) window.clearTimeout(this.restartTimer);
         this.restartTimer = window.setTimeout(() => {
           this.spawnAndStart();
-        }, 220);
+        }, 120);
       } else {
         this.callbacks.onListeningChange(false);
       }
@@ -448,7 +556,7 @@ export class ContinuousSpeechListener {
       rec.start();
     } catch {
       this.isRunning = false;
-      this.restartTimer = window.setTimeout(() => this.spawnAndStart(), 400);
+      this.restartTimer = window.setTimeout(() => this.spawnAndStart(), 300);
     }
   }
 }
@@ -461,6 +569,11 @@ export class VachanAudioEngine {
   private recordedChunks: Blob[] = [];
   private rafId: number | null = null;
   private simulatedNoiseBoost = 0;
+
+  // Optional 16kHz PCM capture buffer for Wispr Flow / Sarvam Cloud STT
+  private scriptNode: ScriptProcessorNode | null = null;
+  private pcmChunks: Float32Array[] = [];
+  private isCapturingPcm = false;
 
   setSimulatedNoise(active: boolean) {
     this.simulatedNoiseBoost = active ? 0.82 : 0;
@@ -490,6 +603,16 @@ export class VachanAudioEngine {
       this.analyser.fftSize = 64;
       source.connect(this.analyser);
 
+      // Passive PCM tap for optional Wispr Flow / Sarvam 16kHz WAV capture
+      this.scriptNode = this.audioCtx.createScriptProcessor(4096, 1, 1);
+      this.scriptNode.onaudioprocess = (ev) => {
+        if (!this.isCapturingPcm) return;
+        const inputData = ev.inputBuffer.getChannelData(0);
+        this.pcmChunks.push(new Float32Array(inputData));
+      };
+      source.connect(this.scriptNode);
+      this.scriptNode.connect(this.audioCtx.destination);
+
       const bufferLength = this.analyser.frequencyBinCount;
       const dataArray = new Uint8Array(bufferLength);
 
@@ -508,7 +631,7 @@ export class VachanAudioEngine {
         onMetrics({
           rms,
           noiseDb,
-          isTooNoisy: noiseDb >= 78 || this.simulatedNoiseBoost > 0.5,
+          isTooNoisy: noiseDb >= 88 || this.simulatedNoiseBoost > 0.5,
           waveform,
         });
         this.rafId = requestAnimationFrame(tick);
@@ -522,6 +645,23 @@ export class VachanAudioEngine {
     }
   }
 
+  startPcmCapture() {
+    this.pcmChunks = [];
+    this.isCapturingPcm = true;
+  }
+
+  stopPcmCaptureAndEncodeWav(): string | null {
+    this.isCapturingPcm = false;
+    if (this.pcmChunks.length === 0 || !this.audioCtx) return null;
+    const b64 = encodePcm16kWavBase64(this.pcmChunks, this.audioCtx.sampleRate);
+    this.pcmChunks = [];
+    return b64;
+  }
+
+  isPcmCapturing(): boolean {
+    return this.isCapturingPcm;
+  }
+
   private startSimulatedMetrics(onMetrics: (m: AudioMetrics) => void) {
     const tick = () => {
       const base = this.simulatedNoiseBoost > 0 ? 0.78 : 0.14;
@@ -533,7 +673,7 @@ export class VachanAudioEngine {
       onMetrics({
         rms,
         noiseDb,
-        isTooNoisy: noiseDb >= 78 || this.simulatedNoiseBoost > 0.5,
+        isTooNoisy: noiseDb >= 88 || this.simulatedNoiseBoost > 0.5,
         waveform,
       });
       this.rafId = requestAnimationFrame(tick);
@@ -572,8 +712,18 @@ export class VachanAudioEngine {
   }
 
   stopMicrophone() {
+    this.isCapturingPcm = false;
+    this.pcmChunks = [];
     if (this.rafId !== null) cancelAnimationFrame(this.rafId);
     this.rafId = null;
+    if (this.scriptNode) {
+      try {
+        this.scriptNode.disconnect();
+      } catch {
+        // ignore
+      }
+      this.scriptNode = null;
+    }
     if (this.mediaRecorder && this.mediaRecorder.state !== 'inactive') {
       try {
         this.mediaRecorder.stop();

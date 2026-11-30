@@ -1,14 +1,84 @@
 /**
- * Indian Informal-Economy Trade Glossary & Accent Normalizer
- * Maps heavy regional phonetic ASR errors ("plai", "haardwer", "levar", "tarikh")
- * and regional words across Hindi, Marathi, Tamil, Telugu, Bengali, and Kannada
- * into canonical trade terms so extraction stays deterministic.
+ * Indian Informal-Economy Trade Glossary, Devanagari Script Bridge & Accent Normalizer
+ * Maps Devanagari Hindi words/digits + heavy regional phonetic ASR errors
+ * ("plai", "haardwer", "levar", "tarikh") into canonical terms so extraction
+ * works accurately whether speech arrives in Devanagari, Hinglish, or Indian English.
  */
 
 export interface NormalizationResult {
   normalizedText: string;
   corrections: string[];
 }
+
+const DEVANAGARI_DIGITS: Record<string, string> = {
+  '०': '0',
+  '१': '1',
+  '२': '2',
+  '३': '3',
+  '४': '4',
+  '५': '5',
+  '६': '6',
+  '७': '7',
+  '८': '8',
+  '९': '9',
+};
+
+const DEVANAGARI_LEXICON: Array<[RegExp, string]> = [
+  [/किचन/g, 'kitchen'],
+  [/रसोई/g, 'kitchen'],
+  [/वुडवर्क|वुड\s*वर्क|लकड़ी\s*का\s*काम/g, 'woodwork'],
+  [/अलमारी|वॉर्डरोब/g, 'wardrobe'],
+  [/पेंटिंग|पेंट|रंगाई/g, 'paint'],
+  [/प्लंबिंग|पाइप/g, 'plumbing'],
+  [/टाइल्स|टाइल/g, 'tile fitting'],
+  [/वायरिंग|बिजली/g, 'electrical work'],
+  [/किराया|डिपॉज़िट|डिपॉजिट/g, 'security deposit'],
+  [/प्लाईवुड|प्लाई/g, 'plywood'],
+  [/हार्डवेयर/g, 'hardware'],
+  [/पॉलिश/g, 'polish'],
+  [/एडवांस|बयाना|पेशगी/g, 'advance'],
+  [/तारीख़|तारीख/g, 'tareekh'],
+  [/मज़दूरी|मजदूरी|लेबर/g, 'labour'],
+  [/उधार|बाकी/g, 'udhaar'],
+  [/सामान|मटीरियल/g, 'materials'],
+  [/मालिक/g, 'malik'],
+  [/ठेकेदार|कॉन्ट्रैक्टर|मिस्त्री/g, 'contractor'],
+  [/शामिल/g, 'shamil'],
+  [/अलग|एक्स्ट्रा/g, 'alag'],
+  [/मेरा/g, 'mera'],
+  [/तुम्हारा|तेरा/g, 'tera'],
+  [/पूरा|पूरी/g, 'poora'],
+  [/आज/g, 'aaj'],
+  [/कल/g, 'kal'],
+  [/दिन/g, 'din'],
+  [/हज़ार|हजार/g, 'hazaar'],
+  [/लाख/g, 'lakh'],
+  [/सौ/g, 'sau'],
+  [/रुपये|रुपए|रुपया/g, 'rupaye'],
+  [/बयालीस/g, 'byaalis'],
+  [/चालीस/g, 'chaalees'],
+  [/पैंतालीस/g, '45'],
+  [/पचास/g, 'pachaas'],
+  [/तीस/g, 'tees'],
+  [/पच्चीस/g, 'pachchees'],
+  [/बीस/g, 'bees'],
+  [/पंद्रह/g, '15'],
+  [/चौदह/g, 'chaudah'],
+  [/तेरह/g, 'terah'],
+  [/बारह/g, 'barah'],
+  [/दस/g, 'das'],
+  [/पाँच|पांच/g, 'paanch'],
+  [/मंज़ूर\s*नहीं|मंजूर\s*नहीं|नहीं\s*मंज़ूर/g, 'manzoor nahi'],
+  [/मंज़ूर|मंजूर|सहमत/g, 'manzoor'],
+  [/बदलो|बदल\s*दो|चेंज/g, 'badlo'],
+  [/भेजो|भेज\s*दो|व्हाट्सऐप/g, 'bhejo'],
+  [/पिछला|पुराना|सुनाओ/g, 'pichhla sunao'],
+  [/हाँ|हां|जी\s*हाँ|सही\s*है|ठीक\s*है/g, 'haan'],
+  [/नहीं/g, 'nahi'],
+  [/में/g, 'mein'],
+  [/तक/g, 'tak'],
+  [/करो/g, 'karo'],
+];
 
 interface GlossaryEntry {
   pattern: RegExp;
@@ -37,6 +107,7 @@ const TRADE_GLOSSARY: GlossaryEntry[] = [
 ];
 
 export const GLOSSARY_KEYWORDS = [
+  'Vachan',
   'hazaar',
   'lakh',
   'tareekh',
@@ -49,11 +120,26 @@ export const GLOSSARY_KEYWORDS = [
   'malik',
   'contractor',
   'manzoor',
+  'badlo',
+  'bhejo',
 ];
 
+export function bridgeDevanagariToCanonical(text: string): string {
+  let out = text.replace(/[०-९]/g, (d) => DEVANAGARI_DIGITS[d] || d);
+  for (const [pattern, rep] of DEVANAGARI_LEXICON) {
+    out = out.replace(pattern, ` ${rep} `);
+  }
+  return out.replace(/\s+/g, ' ').trim();
+}
+
 export function normalizeIndianTradeSpeech(rawText: string): NormalizationResult {
-  let normalizedText = rawText.trim();
+  const bridged = bridgeDevanagariToCanonical(rawText.trim());
+  let normalizedText = bridged;
   const corrections: string[] = [];
+
+  if (bridged !== rawText.trim() && /[\u0900-\u097F]/.test(rawText)) {
+    corrections.push('Devanagari → canonical');
+  }
 
   for (const entry of TRADE_GLOSSARY) {
     if (entry.pattern.test(normalizedText)) {
