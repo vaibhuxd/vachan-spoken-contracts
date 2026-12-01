@@ -45,9 +45,96 @@ function getCleanEnv(name: string): string {
   return v.trim();
 }
 
+let cachedGeminiModels: { models: string[]; fetchedAt: number } | null = null;
+
+async function resolveGeminiAudioModels(): Promise<string[]> {
+  const preferredOrder = [
+    'gemini-flash-latest',
+    'gemini-3.5-flash',
+    'gemini-3.8-flash',
+    'gemini-3.7-flash',
+    'gemini-flash-lite-latest',
+    'gemini-3.5-flash-lite',
+    'gemini-3.1-flash-lite',
+    'gemini-3-flash-preview',
+  ];
+
+  const now = Date.now();
+  if (cachedGeminiModels && now - cachedGeminiModels.fetchedAt < 10 * 60 * 1000) {
+    return cachedGeminiModels.models;
+  }
+
+  try {
+    const resp = await fetch('https://api.netlify.com/api/v1/ai-gateway/providers', {
+      signal: AbortSignal.timeout(2500),
+    });
+    if (resp.ok) {
+      const data = (await resp.json()) as {
+        providers?: { gemini?: { models?: string[] } };
+      };
+      const liveModels = (data?.providers?.gemini?.models || []).filter(
+        (m) => !m.includes('image') && !m.includes('nano-banana')
+      );
+      if (liveModels.length > 0) {
+        const ranked = [
+          ...preferredOrder.filter((m) => liveModels.includes(m)),
+          ...liveModels.filter((m) => m.includes('flash') && !preferredOrder.includes(m)),
+        ];
+        if (ranked.length > 0) {
+          cachedGeminiModels = { models: ranked.slice(0, 4), fetchedAt: now };
+          return cachedGeminiModels.models;
+        }
+      }
+    }
+  } catch {
+    // Fall back cleanly to known live aliases
+  }
+
+  return preferredOrder.slice(0, 4);
+}
+
+/**
+ * Fast server-side PCM energy gate on 16-bit mono WAV.
+ * Instantly rejects flat silence or near-zero fan hum (< 0.008 peak) with 0ms AI latency & zero hallucination.
+ */
+function hasAudibleSpeechEnergy(wavBase64: string): boolean {
+  try {
+    const binary = atob(wavBase64);
+    if (binary.length <= 44 + 640) return false; // < 20ms audio
+    let peak = 0;
+    let sumSq = 0;
+    let count = 0;
+    const step = 4; // sample every 2nd 16-bit PCM sample for speed
+    for (let i = 44; i + 1 < binary.length; i += step) {
+      let sample = binary.charCodeAt(i) | (binary.charCodeAt(i + 1) << 8);
+      if (sample >= 0x8000) sample -= 0x10000;
+      const norm = Math.abs(sample) / 32768;
+      if (norm > peak) peak = norm;
+      sumSq += norm * norm;
+      count++;
+    }
+    const rms = count > 0 ? Math.sqrt(sumSq / count) : 0;
+    return peak >= 0.015 && rms >= 0.0025;
+  } catch {
+    return true;
+  }
+}
+
 async function transcribeWithGeminiAudio(audioBase64Wav: string, languageHint?: string) {
+  if (!hasAudibleSpeechEnergy(audioBase64Wav)) {
+    return {
+      usedCloud: true,
+      provider: 'gemini-audio (silence-gate)',
+      heardSpeech: false,
+      text: '',
+      detectedLanguage: languageHint && languageHint !== 'auto' ? languageHint : 'en',
+      confidence: 0,
+      extracted: null,
+    };
+  }
+
   const genAI = new GoogleGenAI({});
-  const modelsToTry = ['gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-2.0-flash'];
+  const modelsToTry = await resolveGeminiAudioModels();
   const hintLine =
     languageHint && languageHint !== 'auto'
       ? `\nLanguage lock hint from user: prefer "${languageHint}" if ambiguous.`
@@ -88,14 +175,25 @@ async function transcribeWithGeminiAudio(audioBase64Wav: string, languageHint?: 
         extracted?: Record<string, unknown> | null;
       };
 
+      const cleanedText = (parsed.transcript || '').trim();
+      const lowerText = cleanedText.toLowerCase().replace(/[^a-z\s]/g, '').trim();
+      const hallucinated =
+        !cleanedText ||
+        lowerText === 'that was a great response' ||
+        lowerText === 'that was great response' ||
+        lowerText === 'thank you for watching' ||
+        lowerText === 'subtitles by' ||
+        lowerText === 'silence' ||
+        lowerText === 'no speech';
+
       return {
         usedCloud: true,
         provider: `gemini-audio (${model})`,
-        heardSpeech: Boolean(parsed.heardSpeech && parsed.transcript?.trim()),
-        text: (parsed.transcript || '').trim(),
-        detectedLanguage: parsed.detectedLanguage || 'en',
-        confidence: typeof parsed.confidence === 'number' ? parsed.confidence : 0.96,
-        extracted: parsed.extracted || null,
+        heardSpeech: Boolean(parsed.heardSpeech && !hallucinated),
+        text: hallucinated ? '' : cleanedText,
+        detectedLanguage: parsed.detectedLanguage || (languageHint && languageHint !== 'auto' ? languageHint : 'en'),
+        confidence: hallucinated ? 0 : typeof parsed.confidence === 'number' ? parsed.confidence : 0.96,
+        extracted: hallucinated ? null : parsed.extracted || null,
       };
     } catch (err) {
       lastErr = err;

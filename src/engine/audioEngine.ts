@@ -216,13 +216,28 @@ export function encodePcm16kWavBase64(chunks: Float32Array[], sourceSampleRate: 
 
   const targetRate = 16000;
   const ratio = sourceSampleRate / targetRate;
-  const outLength = Math.max(1, Math.floor(merged.length / ratio));
-  const pcm16 = new Int16Array(outLength);
+  const rawLength = Math.max(1, Math.floor(merged.length / ratio));
+  const resampled = new Float32Array(rawLength);
 
-  for (let i = 0; i < outLength; i++) {
+  for (let i = 0; i < rawLength; i++) {
     const srcIdx = Math.min(merged.length - 1, Math.floor(i * ratio));
-    const clamped = Math.max(-1, Math.min(1, merged[srcIdx]));
-    pcm16[i] = clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff;
+    resampled[i] = Math.max(-1, Math.min(1, merged[srcIdx]));
+  }
+
+  // Trim excessive leading silence (> 0.4s before first audible sample) for faster, cleaner STT
+  let firstSpeechIdx = 0;
+  for (let i = 0; i < resampled.length; i++) {
+    if (Math.abs(resampled[i]) >= 0.015) {
+      firstSpeechIdx = Math.max(0, i - Math.floor(targetRate * 0.4));
+      break;
+    }
+  }
+  const trimmed = firstSpeechIdx > 0 ? resampled.subarray(firstSpeechIdx) : resampled;
+  const outLength = Math.max(1, trimmed.length);
+  const pcm16 = new Int16Array(outLength);
+  for (let i = 0; i < outLength; i++) {
+    const s = trimmed[i];
+    pcm16[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
   }
 
   const buffer = new ArrayBuffer(44 + pcm16.length * 2);
@@ -685,7 +700,7 @@ export class VachanAudioEngine {
       }
       const source = this.audioCtx.createMediaStreamSource(this.stream);
       this.analyser = this.audioCtx.createAnalyser();
-      this.analyser.fftSize = 128;
+      this.analyser.fftSize = 256;
       source.connect(this.analyser);
 
       // Silent zero-gain sink prevents acoustic feedback / AEC mic muting
@@ -712,14 +727,13 @@ export class VachanAudioEngine {
         let speechSum = 0;
         let speechBins = 0;
         const waveform: number[] = [];
-        // Bins 2..17 roughly span 375Hz..3200Hz (human speech band), ignoring 50-200Hz laptop fan hum!
+        // With fftSize=256 at 48kHz (187.5Hz/bin): bins 2..17 span 375Hz..3187Hz (human speech band),
+        // skipping bins 0..1 (DC & 50-200Hz laptop fan/AC hum) while keeping male & female voice pitch!
         for (let i = 0; i < 16; i++) {
           const binVal = dataArray[i + 2] / 255;
           sum += binVal * binVal;
-          if (i >= 1 && i <= 12) {
-            speechSum += binVal * binVal;
-            speechBins++;
-          }
+          speechSum += binVal * binVal;
+          speechBins++;
           waveform.push(Math.min(1, binVal + this.simulatedNoiseBoost * (0.4 + Math.random() * 0.6)));
         }
         const rms = Math.min(1, Math.sqrt(sum / 16) + this.simulatedNoiseBoost);

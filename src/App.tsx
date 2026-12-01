@@ -276,11 +276,12 @@ export default function App() {
         offline: stateRef.current.isOfflineSim,
         ttsConfig,
         onStart: (meta) => {
+          const sttPrefix = stateRef.current.serverHasCloudStt ? 'Gemini Audio' : 'Whisper AI';
           if (meta.provider === 'elevenlabs') {
-            setEngineBadge('ElevenLabs · On-Device Whisper AI');
+            setEngineBadge(`ElevenLabs · ${sttPrefix}`);
           } else if (meta.provider === 'neural-indian') {
             const shortName = meta.voiceName.replace(/^[a-z]{2}-[A-Z]{2}-/, '').replace('Neural', '');
-            setEngineBadge(`Whisper AI · ${shortName} (${lang.toUpperCase()})`);
+            setEngineBadge(`${sttPrefix} · ${shortName} (${lang.toUpperCase()})`);
           } else if (meta.provider === 'browser-fallback') {
             setEngineBadge('Offline Browser Voice Fallback');
           }
@@ -577,15 +578,32 @@ export default function App() {
             deadlineDate: latest.deadlineDate,
           };
           const pair = buildSummaryPairForLanguage(fakeTerms, detectedLang);
-          await vachanSpeak(`Pichhla contract ${latest.contractId}: ${pair.displayText}`, detectedLang, {
-            spokenText: `पिछला कॉन्ट्रैक्ट सुनिए। ${pair.spokenText}`,
+          const replayDisplay =
+            detectedLang === 'en'
+              ? `Last contract ${latest.contractId}: ${pair.displayText}`
+              : `Pichhla contract ${latest.contractId}: ${pair.displayText}`;
+          const replaySpoken =
+            detectedLang === 'en'
+              ? `Last contract ${latest.contractId}. ${pair.spokenText}`
+              : `पिछला कॉन्ट्रैक्ट सुनिए। ${pair.spokenText}`;
+          await vachanSpeak(replayDisplay, detectedLang, {
+            spokenText: replaySpoken,
             hint: 'Retrieved from local IndexedDB vault by voice.',
           });
         } else {
-          await vachanSpeak('Abhi koi pichhla contract save nahi hai.', detectedLang, {
-            spokenText: 'अभी कोई पिछला कॉन्ट्रैक्ट सेव नहीं है।',
-            hint: 'No previous contract found in vault.',
-          });
+          await vachanSpeak(
+            detectedLang === 'en'
+              ? 'No previous contract saved yet.'
+              : 'Abhi koi pichhla contract save nahi hai.',
+            detectedLang,
+            {
+              spokenText:
+                detectedLang === 'en'
+                  ? 'No previous contract saved yet.'
+                  : 'अभी कोई पिछला कॉन्ट्रैक्ट सेव नहीं है।',
+              hint: 'No previous contract found in vault.',
+            }
+          );
         }
         return;
       }
@@ -593,10 +611,15 @@ export default function App() {
       // Voice WhatsApp Trigger on SEALED ("Bhejo")
       if (currentState === 'SEALED' && extraction.intent === 'send' && sealedContract) {
         window.open(buildWhatsAppShareUrl(sealedContract), '_blank', 'noopener,noreferrer');
-        await vachanSpeak('WhatsApp share khul gaya hai.', detectedLang, {
-          spokenText: 'व्हाट्सऐप शेयर खुल गया है।',
-          hint: 'Opened formatted bilingual contract in WhatsApp.',
-        });
+        await vachanSpeak(
+          detectedLang === 'en' ? 'WhatsApp share opened.' : 'WhatsApp share khul gaya hai.',
+          detectedLang,
+          {
+            spokenText:
+              detectedLang === 'en' ? 'WhatsApp share is open.' : 'व्हाट्सऐप शेयर खुल गया है।',
+            hint: 'Opened formatted bilingual contract in WhatsApp.',
+          }
+        );
         return;
       }
 
@@ -685,20 +708,31 @@ export default function App() {
         if (extraction.intent === 'edit') {
           if (extraction.terms.advanceInr !== null && extraction.updatedFields.includes('advanceInr')) {
             const amtWords = amountToDevanagariWords(extraction.terms.advanceInr);
-            await vachanSpeak(
-              `Theek hai, advance ab ₹${extraction.terms.advanceInr.toLocaleString('en-IN')} kar diya. Kya ab sab sahi hai? 'Haan' boliye.`,
-              detectedLang,
-              {
-                spokenText: `ठीक है, एडवांस अब ${amtWords} रुपये कर दिया है। क्या अब सब सही है? 'हाँ' बोलिए।`,
-                hint: 'Single-field voice edit applied — only the updated line was re-read.',
-              }
-            );
+            const editDisplay =
+              detectedLang === 'en'
+                ? `Updated advance to ₹${extraction.terms.advanceInr.toLocaleString('en-IN')}. Is everything correct? Say 'Yes'.`
+                : `Theek hai, advance ab ₹${extraction.terms.advanceInr.toLocaleString('en-IN')} kar diya. Kya ab sab sahi hai? 'Haan' boliye.`;
+            const editSpoken =
+              detectedLang === 'en'
+                ? `Updated advance to ${extraction.terms.advanceInr} rupees. Is everything correct? Say yes.`
+                : `ठीक है, एडवांस अब ${amtWords} रुपये कर दिया है। क्या अब सब सही है? 'हाँ' बोलिए।`;
+            await vachanSpeak(editDisplay, detectedLang, {
+              spokenText: editSpoken,
+              hint: 'Single-field voice edit applied — only the updated line was re-read.',
+            });
           } else {
             const pair = buildSummaryPairForLanguage(extraction.terms, detectedLang);
-            await vachanSpeak(`Badlav save ho gaya. ${pair.displayText}`, detectedLang, {
-              spokenText: `बदलाव सेव हो गया है। ${pair.spokenText}`,
-              hint: 'Updated summary read back aloud.',
-            });
+            await vachanSpeak(
+              detectedLang === 'en' ? `Change saved. ${pair.displayText}` : `Badlav save ho gaya. ${pair.displayText}`,
+              detectedLang,
+              {
+                spokenText:
+                  detectedLang === 'en'
+                    ? `Change saved. ${pair.spokenText}`
+                    : `बदलाव सेव हो गया है। ${pair.spokenText}`,
+                hint: 'Updated summary read back aloud.',
+              }
+            );
           }
           armSilenceWatchdog();
           return;
@@ -955,6 +989,10 @@ export default function App() {
                 setInterimText('Voice detected — keep speaking, pause 1.7s or tap orb to finish');
               }
               lastSpeechAtRef.current = now;
+              // Safety cap: if speaking continuously in a noisy room for > 15s, auto-submit turn
+              if (now - turnStartedAtRef.current >= 15000) {
+                finishMicTurnRef.current();
+              }
             }
           } else {
             speechFramesCountRef.current = 0;
