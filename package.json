@@ -12,6 +12,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@google/genai": "^3.6.1",
     "express": "^4.21.2",
     "lucide-react": "^0.469.0",
     "msedge-tts": "^2.1.1",

@@ -112,7 +112,13 @@ function extractSpokenNames(rawText: string): { speaker1?: string; speaker2?: st
  * Open-domain fallback: if a user speaks ANY arbitrary work/deal not in SCOPE_PATTERNS,
  * distill the spoken description into a clean concise contract title instead of ignoring it!
  */
+const CONVERSATIONAL_FILLER =
+  /^(that\s+was\s+(a\s+)?great\s+response|thank\s+you|thanks|hello|hi|hey|testing|test|mic\s+check|can\s+you\s+hear\s+me|good\s+morning|good\s+evening|ok|okay|nothing|never\s+mind|wait\s+a\s+second)[\s.!?]*$/i;
+
 function extractOpenDomainScope(rawText: string): string | null {
+  if (CONVERSATIONAL_FILLER.test(rawText.trim())) {
+    return null;
+  }
   // Check explicit "for <activity>" clause (e.g., "paying 5000 for dog grooming tomorrow")
   const forMatch = rawText.match(
     /\b(?:for|about|regarding)\s+([a-zA-Z0-9\s,&'-]{3,42}?)(?:\s+(?:for|at|in|by|on|before|within|from|to|with|costing|worth|rupees?|rupaye|rs|₹|inr|advance|tomorrow|today|next|\d)|\s*[.,!?]|$)/i

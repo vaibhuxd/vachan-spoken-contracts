@@ -9,6 +9,7 @@ import { LanguageCode } from '../types/vachan';
 
 export interface AudioMetrics {
   rms: number;
+  speechBandRms: number;
   noiseDb: number;
   isTooNoisy: boolean;
   waveform: number[];
@@ -258,11 +259,32 @@ export function encodePcm16kWavBase64(chunks: Float32Array[], sourceSampleRate: 
   return btoa(binary);
 }
 
+export interface CloudSttExtracted {
+  workScope?: string | null;
+  totalAmountInr?: number | null;
+  materialsBy?: string | null;
+  advanceInr?: number | null;
+  deadlineDate?: string | null;
+  speaker1Name?: string | null;
+  speaker2Name?: string | null;
+  intent?: 'negotiation' | 'confirm' | 'edit' | 'consent' | 'refuse' | 'send' | 'replay';
+}
+
+export interface CloudSttResult {
+  usedCloud: boolean;
+  heardSpeech: boolean;
+  text: string;
+  provider: string;
+  detectedLanguage?: LanguageCode;
+  confidence?: number;
+  extracted?: CloudSttExtracted | null;
+}
+
 export async function transcribeWithCloudStt(
   audioBase64Wav: string,
-  lang: LanguageCode,
+  lang: LanguageCode | 'auto',
   sttConfig: SttConfig
-): Promise<{ text: string; provider: string; detectedLanguage?: string } | null> {
+): Promise<CloudSttResult | null> {
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   if (sttConfig.wisprFlowKey?.trim()) {
     headers['x-wispr-key'] = sttConfig.wisprFlowKey.trim();
@@ -276,21 +298,33 @@ export async function transcribeWithCloudStt(
     headers,
     body: JSON.stringify({
       audioBase64Wav,
-      languages: [lang, 'en'],
+      languages: lang === 'auto' ? ['hi', 'en'] : [lang, 'en'],
+      languageLock: lang,
     }),
   });
   if (!resp.ok) return null;
   const data = (await resp.json()) as {
     usedCloud?: boolean;
+    heardSpeech?: boolean;
     text?: string;
     provider?: string;
     detectedLanguage?: string;
+    confidence?: number;
+    extracted?: CloudSttExtracted | null;
   };
-  if (!data.usedCloud || !data.text?.trim()) return null;
+  if (!data.usedCloud) return null;
+  const validLangs: LanguageCode[] = ['hi', 'en', 'ta', 'mr', 'te', 'bn', 'kn'];
+  const det = validLangs.includes(data.detectedLanguage as LanguageCode)
+    ? (data.detectedLanguage as LanguageCode)
+    : undefined;
   return {
-    text: data.text.trim(),
+    usedCloud: true,
+    heardSpeech: Boolean(data.heardSpeech ?? data.text?.trim()),
+    text: (data.text || '').trim(),
     provider: data.provider || 'cloud-stt',
-    detectedLanguage: data.detectedLanguage,
+    detectedLanguage: det,
+    confidence: data.confidence ?? 0.96,
+    extracted: data.extracted || null,
   };
 }
 
@@ -613,6 +647,7 @@ export class VachanAudioEngine {
       const noiseDb = this.simulatedNoiseBoost > 0 ? 86 : Math.round(34 + rms * 28);
       onMetrics({
         rms,
+        speechBandRms: this.speechPulseLevel,
         noiseDb,
         isTooNoisy: this.simulatedNoiseBoost > 0.5,
         waveform,
@@ -645,9 +680,12 @@ export class VachanAudioEngine {
         window.AudioContext ||
         (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       this.audioCtx = new AudioCtx();
+      if (this.audioCtx.state === 'suspended') {
+        await this.audioCtx.resume();
+      }
       const source = this.audioCtx.createMediaStreamSource(this.stream);
       this.analyser = this.audioCtx.createAnalyser();
-      this.analyser.fftSize = 64;
+      this.analyser.fftSize = 128;
       source.connect(this.analyser);
 
       // Silent zero-gain sink prevents acoustic feedback / AEC mic muting
@@ -671,16 +709,25 @@ export class VachanAudioEngine {
         if (!this.analyser) return;
         this.analyser.getByteFrequencyData(dataArray);
         let sum = 0;
+        let speechSum = 0;
+        let speechBins = 0;
         const waveform: number[] = [];
+        // Bins 2..17 roughly span 375Hz..3200Hz (human speech band), ignoring 50-200Hz laptop fan hum!
         for (let i = 0; i < 16; i++) {
-          const val = dataArray[i] / 255;
-          sum += val * val;
-          waveform.push(Math.min(1, val + this.simulatedNoiseBoost * (0.4 + Math.random() * 0.6)));
+          const binVal = dataArray[i + 2] / 255;
+          sum += binVal * binVal;
+          if (i >= 1 && i <= 12) {
+            speechSum += binVal * binVal;
+            speechBins++;
+          }
+          waveform.push(Math.min(1, binVal + this.simulatedNoiseBoost * (0.4 + Math.random() * 0.6)));
         }
         const rms = Math.min(1, Math.sqrt(sum / 16) + this.simulatedNoiseBoost);
+        const speechBandRms = Math.min(1, Math.sqrt(speechSum / Math.max(1, speechBins)));
         const noiseDb = Math.round(32 + rms * 58);
         onMetrics({
           rms,
+          speechBandRms,
           noiseDb,
           isTooNoisy: noiseDb >= 88 || this.simulatedNoiseBoost > 0.5,
           waveform,

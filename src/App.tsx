@@ -45,6 +45,7 @@ import {
   sha256Hex,
 } from './engine/cryptoSeal';
 import {
+  CloudSttExtracted,
   encodePcm16kWavBase64,
   speakAloud,
   stopSpeakingNow,
@@ -119,12 +120,15 @@ export default function App() {
   const [serverHasCloudStt, setServerHasCloudStt] = useState(false);
   const [whisperProgress, setWhisperProgress] = useState<number>(0);
   const [isRecordingTurn, setIsRecordingTurn] = useState(false);
+  const [languageLock, setLanguageLock] = useState<'auto' | LanguageCode>('auto');
 
   const audioEngineRef = useRef<VachanAudioEngine | null>(null);
   const silenceTimerRef = useRef<number | null>(null);
   const isSpeakingRef = useRef<boolean>(false);
   const isRecordingTurnRef = useRef<boolean>(false);
   const speechDetectedInTurnRef = useRef<boolean>(false);
+  const speechFramesCountRef = useRef<number>(0);
+  const ambientFloorRef = useRef<number>(0.02);
   const lastSpeechAtRef = useRef<number>(0);
   const turnStartedAtRef = useRef<number>(0);
   const isTranscribingRef = useRef<boolean>(false);
@@ -148,6 +152,7 @@ export default function App() {
     wisprFlowKey,
     sarvamKey,
     serverHasCloudStt,
+    languageLock,
   });
   stateRef.current = {
     vachanState,
@@ -166,6 +171,7 @@ export default function App() {
     wisprFlowKey,
     sarvamKey,
     serverHasCloudStt,
+    languageLock,
   };
 
   useEffect(() => {
@@ -173,32 +179,35 @@ export default function App() {
     fetch('/api/config')
       .then((r) => r.json())
       .then((data) => {
-        if (data?.sttProvider === 'wispr-flow' || data?.sttProvider === 'sarvam-saaras') {
+        const cloudSttAvailable =
+          data?.sttProvider === 'gemini-audio-gateway' ||
+          data?.sttProvider === 'wispr-flow' ||
+          data?.sttProvider === 'sarvam-saaras';
+        if (cloudSttAvailable) {
           setServerHasCloudStt(true);
         }
-        if (data?.ttsProvider === 'elevenlabs') {
+        if (data?.sttProvider === 'gemini-audio-gateway') {
+          setEngineBadge('Gemini Multimodal Audio · Neural Voice');
+        } else if (data?.ttsProvider === 'elevenlabs') {
           setEngineBadge('ElevenLabs · On-Device Whisper AI');
         } else if (data?.sttProvider === 'wispr-flow') {
           setEngineBadge('Wispr Flow STT · Neural Voice');
         } else {
           setEngineBadge('On-Device Whisper AI · Swara (Zero-Key)');
         }
+
+        // Only preload 40MB local Whisper if no cloud STT gateway is active
+        if (!cloudSttAvailable) {
+          window.setTimeout(() => {
+            loadLocalWhisper((pct) => setWhisperProgress(pct)).catch(() => {});
+          }, 800);
+        }
       })
       .catch(() => {
         setEngineBadge('On-Device Whisper AI · Ready');
       });
 
-    // Silently warm-load On-Device Whisper AI (~40 MB, cached in browser after 1st visit)
-    const warmTimer = window.setTimeout(() => {
-      loadLocalWhisper((pct) => {
-        setWhisperProgress(pct);
-      }).catch(() => {
-        // Retry lazily when user taps mic
-      });
-    }, 600);
-
     return () => {
-      window.clearTimeout(warmTimer);
       stopSpeakingNow();
       isRecordingTurnRef.current = false;
       audioEngineRef.current?.stopMicrophone();
@@ -444,12 +453,21 @@ export default function App() {
       speaker: 'speaker1' | 'speaker2';
       speakerName?: string;
       forcedLang?: LanguageCode;
+      cloudExtracted?: CloudSttExtracted | null;
     }) => {
       stopSpeakingNow();
       clearSilenceTimer();
 
       const currentState = stateRef.current.vachanState;
-      const detectedLang = input.forcedLang || detectUtteranceLanguage(input.text, 'hi');
+      const locked = stateRef.current.languageLock;
+      const detectedLang: LanguageCode =
+        input.forcedLang ||
+        (locked !== 'auto'
+          ? locked
+          : detectUtteranceLanguage(
+              input.text,
+              stateRef.current.speakers[input.speaker === 'speaker1' ? 0 : 1].language || 'en'
+            ));
 
       const nextSpeakers = stateRef.current.speakers.map((sp, i) => {
         if ((i === 0 && input.speaker === 'speaker1') || (i === 1 && input.speaker === 'speaker2')) {
@@ -476,10 +494,50 @@ export default function App() {
       }
 
       setOrbState('Thinking');
-      const extraction = extractContractTerms(input.text, stateRef.current.terms, {
+      const localExtraction = extractContractTerms(input.text, stateRef.current.terms, {
         asrConfidence: input.confidence,
         currentState,
       });
+
+      // Merge Gemini Multimodal Audio structured fields (when available) cleanly onto local extraction
+      const ce = input.cloudExtracted;
+      const mergedTerms: ContractTerms = {
+        ...localExtraction.terms,
+        fieldConfidence: { ...localExtraction.terms.fieldConfidence },
+      };
+      const mergedUpdated = [...localExtraction.updatedFields];
+      const applyCloudField = <K extends keyof ContractTerms>(
+        key: K,
+        val: ContractTerms[K] | undefined | null
+      ) => {
+        if (val !== undefined && val !== null && val !== '' && mergedTerms[key] !== val) {
+          mergedTerms[key] = val;
+          if (!mergedUpdated.includes(String(key))) mergedUpdated.push(String(key));
+        }
+      };
+
+      if (ce) {
+        applyCloudField('workScope', ce.workScope || null);
+        if (typeof ce.totalAmountInr === 'number' && ce.totalAmountInr > 0) {
+          applyCloudField('totalAmountInr', Math.round(ce.totalAmountInr));
+        }
+        applyCloudField('materialsBy', ce.materialsBy || null);
+        if (typeof ce.advanceInr === 'number' && ce.advanceInr >= 0) {
+          applyCloudField('advanceInr', Math.round(ce.advanceInr));
+        }
+        applyCloudField('deadlineDate', ce.deadlineDate || null);
+      }
+
+      const extraction = {
+        ...localExtraction,
+        terms: mergedTerms,
+        updatedFields: mergedUpdated,
+        intent: ce?.intent || localExtraction.intent,
+        detectedNames: {
+          speaker1: ce?.speaker1Name || localExtraction.detectedNames.speaker1,
+          speaker2: ce?.speaker2Name || localExtraction.detectedNames.speaker2,
+        },
+      };
 
       // Dynamically apply real spoken speaker names (e.g., "I am Rahul paying Amit...")
       const namedSpeakers = nextSpeakers.map((sp, i) => {
@@ -560,8 +618,25 @@ export default function App() {
         return;
       }
 
-      // STATE TRANSITIONS
+      // STATE TRANSITIONS (Strictly a Spoken Contract witness — never chats on empty filler!)
       if (currentState === 'IDLE' || currentState === 'LISTENING' || currentState === 'CLARIFYING') {
+        const hasAnyRealTerm = Boolean(
+          extraction.terms.workScope ||
+            extraction.terms.totalAmountInr !== null ||
+            extraction.terms.materialsBy ||
+            extraction.terms.advanceInr !== null ||
+            extraction.terms.deadlineDate
+        );
+
+        if (!hasAnyRealTerm && extraction.updatedFields.length === 0) {
+          setVachanState('LISTENING');
+          setOrbState('Listening');
+          setStatusLine(`Heard: "${input.text}" — state the work, amount, and date to begin`);
+          setSubHint('Speak your deal naturally (work, price, materials/terms, deadline).');
+          beginMicTurnRef.current();
+          return;
+        }
+
         const detectedLoopholes = detectLoopholes(extraction.terms);
         setLoopholes(detectedLoopholes);
 
@@ -592,14 +667,14 @@ export default function App() {
               : q.spokenHi;
           await vachanSpeak(displayQ, detectedLang, {
             spokenText: spokenQ,
-            hint: `Loophole caught: ${q.reason}`,
+            hint: `Missing detail caught: ${q.reason}`,
           });
           armSilenceWatchdog();
         } else {
           setVachanState('LISTENING');
           setOrbState('Listening');
-          setStatusLine('Captured live — keep talking, mic is continuously listening');
-          setSubHint('Speak remaining terms (materials, advance, deadline) — mic is live.');
+          setStatusLine('Captured live — keep speaking remaining deal terms');
+          setSubHint('Speak remaining terms (work, price, materials, advance, deadline) — mic is live.');
           armSilenceWatchdog();
           beginMicTurnRef.current();
         }
@@ -723,6 +798,7 @@ export default function App() {
     if (isSpeakingRef.current || isTranscribingRef.current) return;
 
     speechDetectedInTurnRef.current = false;
+    speechFramesCountRef.current = 0;
     lastSpeechAtRef.current = 0;
     turnStartedAtRef.current = performance.now();
     isRecordingTurnRef.current = true;
@@ -732,16 +808,8 @@ export default function App() {
     setOrbState('Listening');
     audioEngineRef.current.startPcmCapture();
 
-    if (!isLocalWhisperReady() && !stateRef.current.wisprFlowKey.trim() && !stateRef.current.sarvamKey.trim() && !stateRef.current.serverHasCloudStt) {
-      setSubHint(
-        whisperProgress > 0 && whisperProgress < 100
-          ? `Speak now! On-Device Whisper AI finishing load (${whisperProgress}%) — pause 1.6s or tap orb to send.`
-          : 'Speak now! Mic is live — pause 1.6s when done or tap the red orb to send.'
-      );
-    } else {
-      setSubHint('Mic live — speak naturally, pause 1.6s when done or tap the red orb to transcribe.');
-    }
-  }, [whisperProgress]);
+    setSubHint('Mic live — speak your deal clearly, then pause 1.7s or tap the red orb.');
+  }, []);
 
   const finishAndTranscribeTurn = useCallback(async () => {
     if (!isRecordingTurnRef.current || isTranscribingRef.current || !audioEngineRef.current) return;
@@ -765,30 +833,39 @@ export default function App() {
     try {
       let recognizedText = '';
       let confidence = 0.94;
+      let detectedFromCloud: LanguageCode | undefined;
+      let cloudExtracted: CloudSttExtracted | null = null;
+      let cloudAnsweredNoSpeech = false;
 
       if (useCloudStt) {
-        setStatusLine('Transcribing with Wispr Flow / Cloud Indian ASR...');
+        setStatusLine('Listening and extracting exact spoken words...');
         const wavB64 = encodePcm16kWavBase64(chunks, sampleRate);
-        const activeLang =
-          stateRef.current.activeSpeakerSlot === 'speaker1'
-            ? stateRef.current.speakers[0].language
-            : stateRef.current.speakers[1].language;
-        const cloudRes = await transcribeWithCloudStt(wavB64, activeLang, {
+        const lock = stateRef.current.languageLock;
+        const cloudRes = await transcribeWithCloudStt(wavB64, lock, {
           wisprFlowKey: stateRef.current.wisprFlowKey,
           sarvamKey: stateRef.current.sarvamKey,
         });
-        if (cloudRes?.text) {
-          recognizedText = cloudRes.text;
-          confidence = 0.96;
-          setEngineBadge(
-            cloudRes.provider === 'wispr-flow'
-              ? 'Wispr Flow API · Neural Voice'
-              : 'Sarvam Saaras · Neural Voice'
-          );
+        if (cloudRes) {
+          if (cloudRes.provider.startsWith('gemini')) {
+            setEngineBadge('Gemini Multimodal Audio · Neural Voice');
+          } else if (cloudRes.provider === 'wispr-flow') {
+            setEngineBadge('Wispr Flow API · Neural Voice');
+          } else {
+            setEngineBadge('Sarvam Saaras · Neural Voice');
+          }
+
+          if (!cloudRes.heardSpeech || !cloudRes.text) {
+            cloudAnsweredNoSpeech = true;
+          } else {
+            recognizedText = cloudRes.text;
+            confidence = cloudRes.confidence ?? 0.96;
+            detectedFromCloud = cloudRes.detectedLanguage;
+            cloudExtracted = cloudRes.extracted || null;
+          }
         }
       }
 
-      if (!recognizedText) {
+      if (!recognizedText && !cloudAnsweredNoSpeech) {
         setStatusLine(
           isLocalWhisperReady()
             ? 'Transcribing your voice on-device...'
@@ -807,11 +884,13 @@ export default function App() {
           text: recognizedText,
           confidence,
           speaker: stateRef.current.activeSpeakerSlot,
+          forcedLang: stateRef.current.languageLock !== 'auto' ? stateRef.current.languageLock : detectedFromCloud,
+          cloudExtracted,
         });
       } else {
         setOrbState('Listening');
-        setStatusLine('Didn’t catch clear words — speak again clearly');
-        setSubHint('Speak closer to your microphone, then pause 1.6s or tap the red orb.');
+        setStatusLine('Listening — speak clearly into your microphone');
+        setSubHint('No speech detected in that clip. Speak your deal, then pause 1.7s or tap orb.');
         if (stateRef.current.vachanState !== 'IDLE' && stateRef.current.vachanState !== 'SEALED') {
           beginMicTurnRef.current();
         }
@@ -819,8 +898,8 @@ export default function App() {
     } catch (err) {
       isTranscribingRef.current = false;
       setOrbState('Listening');
-      setStatusLine('Transcription retry needed — tap orb and speak again');
-      setSubHint(err instanceof Error ? err.message : 'Whisper AI error');
+      setStatusLine('Listening — tap orb and speak again');
+      setSubHint(err instanceof Error ? err.message : 'Audio transcription error');
       if (stateRef.current.vachanState !== 'IDLE' && stateRef.current.vachanState !== 'SEALED') {
         beginMicTurnRef.current();
       }
@@ -858,21 +937,34 @@ export default function App() {
         setWaveform(metrics.waveform);
         setNoiseDb(metrics.noiseDb);
 
-        // Real-time Voice Activity Detection (VAD) while recording a turn
+        // Speech-band adaptive VAD (375Hz..3200Hz): ignores 50-200Hz laptop fan/AC hum!
         if (isRecordingTurnRef.current && !isSpeakingRef.current && !isTranscribingRef.current) {
           const now = performance.now();
-          if (metrics.rms > 0.032) {
-            if (!speechDetectedInTurnRef.current) {
-              speechDetectedInTurnRef.current = true;
-              setInterimText('Voice detected — keep speaking, pause 1.6s or tap orb to send');
+          const speechEnergy = metrics.speechBandRms;
+          const threshold = Math.max(0.068, ambientFloorRef.current * 2.2);
+
+          if (!speechDetectedInTurnRef.current) {
+            ambientFloorRef.current = ambientFloorRef.current * 0.94 + speechEnergy * 0.06;
+          }
+
+          if (speechEnergy > threshold) {
+            speechFramesCountRef.current += 1;
+            if (speechFramesCountRef.current >= 4) {
+              if (!speechDetectedInTurnRef.current) {
+                speechDetectedInTurnRef.current = true;
+                setInterimText('Voice detected — keep speaking, pause 1.7s or tap orb to finish');
+              }
+              lastSpeechAtRef.current = now;
             }
-            lastSpeechAtRef.current = now;
-          } else if (
-            speechDetectedInTurnRef.current &&
-            now - lastSpeechAtRef.current >= 1650 &&
-            now - turnStartedAtRef.current >= 900
-          ) {
-            finishMicTurnRef.current();
+          } else {
+            speechFramesCountRef.current = 0;
+            if (
+              speechDetectedInTurnRef.current &&
+              now - lastSpeechAtRef.current >= 1700 &&
+              now - turnStartedAtRef.current >= 1000
+            ) {
+              finishMicTurnRef.current();
+            }
           }
         }
       });
@@ -885,14 +977,16 @@ export default function App() {
       }
     }
 
-    // 4. First tap from IDLE: greet aloud, then immediately start capturing user's real voice
+    // 4. First tap from IDLE: greet aloud in active/locked language, then arm real mic immediately
     if (vachanState === 'IDLE') {
       stateRef.current.vachanState = 'LISTENING';
       setVachanState('LISTENING');
-      const g = getSpokenPromptPair('greeting', speakers[0].language);
-      await vachanSpeak(g.displayText, speakers[0].language, {
+      const startLang: LanguageCode =
+        stateRef.current.languageLock !== 'auto' ? stateRef.current.languageLock : speakers[0].language;
+      const g = getSpokenPromptPair('greeting', startLang);
+      await vachanSpeak(g.displayText, startLang, {
         spokenText: g.spokenText,
-        hint: 'Speaking greeting... your mic will arm automatically the moment Vachan finishes.',
+        hint: 'Speaking greeting... your mic will arm automatically right after.',
       });
       return;
     }
@@ -1157,6 +1251,21 @@ export default function App() {
             >
               <Globe2 size={12} /> S2 ({speakers[1].name}):{' '}
               <strong>{SUPPORTED_LANGUAGES[speakers[1].language].code.toUpperCase()}</strong>
+            </button>
+            <button
+              type="button"
+              className={`lang-pill ${languageLock !== 'auto' ? 'active' : ''}`}
+              onClick={() => {
+                const cycle: Array<'auto' | LanguageCode> = ['auto', 'en', 'hi', 'ta', 'mr'];
+                const next = cycle[(cycle.indexOf(languageLock) + 1) % cycle.length];
+                setLanguageLock(next);
+                if (next !== 'auto') {
+                  setSpeakers((prev) => prev.map((sp) => ({ ...sp, language: next })));
+                }
+              }}
+              title="Tap to lock listening & response language (Auto / EN / HI / TA / MR)"
+            >
+              Lang: <strong>{languageLock.toUpperCase()}</strong>
             </button>
             <div className={`noise-pill ${noiseDb >= 76 ? 'noisy' : ''}`}>
               <Radio size={12} />

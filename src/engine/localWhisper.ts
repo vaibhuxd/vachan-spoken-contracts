@@ -1,9 +1,7 @@
 /**
- * On-Device Whisper AI Speech-to-Text Engine (Zero API Keys, Works in ALL Browsers)
- * Loads `onnx-community/whisper-tiny` (quantized q8 WASM) via Transformers.js v3 ESM CDN.
- * Caches automatically in browser Cache Storage after first download (~40 MB),
- * completely eliminating Google Web Speech API `network` errors in Edge, Brave,
- * Arc, Firefox, Safari, and Electron/Antigravity browsers.
+ * On-Device Whisper AI Speech-to-Text Engine (Zero API Keys, Offline Fallback)
+ * Includes strict peak-amplitude silence gate and anti-hallucination filter so
+ * laptop fan hum or quiet audio NEVER hallucinates fake phrases like "That was a great response".
  */
 
 type WhisperPipeline = (
@@ -13,6 +11,25 @@ type WhisperPipeline = (
 
 let cachedPipeline: WhisperPipeline | null = null;
 let loadingPromise: Promise<WhisperPipeline> | null = null;
+
+// Common whisper-tiny hallucinations on silence / fan noise
+const WHISPER_HALLUCINATION_PATTERNS = [
+  /^thank\s+you(\s+very\s+much|\s+for\s+watching|\s+so\s+much)?\.?!*$/i,
+  /^thanks(\s+for\s+watching)?\.?!*$/i,
+  /^that\s+was\s+(a\s+)?great\s+response\.?!*$/i,
+  /^please\s+subscribe.*$/i,
+  /^subscribe\s+to\s+my\s+channel.*$/i,
+  /^you\.?!*$/i,
+  /^bye\.?!*$/i,
+  /^okay\.?!*$/i,
+  /^\.+$/,
+];
+
+export function isWhisperHallucination(text: string): boolean {
+  const clean = text.trim();
+  if (clean.length < 2) return true;
+  return WHISPER_HALLUCINATION_PATTERNS.some((rx) => rx.test(clean));
+}
 
 export function isLocalWhisperReady(): boolean {
   return cachedPipeline !== null;
@@ -27,7 +44,6 @@ export async function loadLocalWhisper(
   loadingPromise = (async () => {
     onProgress?.(5, 'Initializing On-Device Whisper AI...');
 
-    // Dynamic ESM import bypassing Webpack static bundling (keeps dist/ tiny & zero native binaries)
     const dynamicImport = new Function('u', 'return import(u)') as (
       url: string
     ) => Promise<{
@@ -47,7 +63,7 @@ export async function loadLocalWhisper(
     const pipe = await pipeline('automatic-speech-recognition', 'onnx-community/whisper-tiny', {
       dtype: 'q8',
       device: 'wasm',
-      progress_callback: (info: { status?: string; progress?: number; file?: string }) => {
+      progress_callback: (info: { status?: string; progress?: number }) => {
         if (typeof info?.progress === 'number') {
           const pct = Math.min(99, Math.max(8, Math.round(info.progress)));
           onProgress?.(pct, `Loading On-Device Whisper AI (${pct}%) — cached after 1st load`);
@@ -66,10 +82,6 @@ export async function loadLocalWhisper(
   return loadingPromise;
 }
 
-/**
- * Downsample Float32 PCM chunks from browser sampleRate (typically 48kHz) to 16kHz mono Float32Array
- * as expected by Whisper.
- */
 export function downsampleTo16kFloat32(
   chunks: Float32Array[],
   sourceSampleRate: number
@@ -110,23 +122,28 @@ export async function transcribeWithLocalWhisper(
   onProgress?: (percent: number, label: string) => void
 ): Promise<string> {
   const pcm16k = downsampleTo16kFloat32(chunks, sourceSampleRate);
-  if (pcm16k.length < 4800) {
-    // Less than 0.3s of audio
-    return '';
+  if (pcm16k.length < 6400) return '';
+
+  // Reject near-silent / low-energy fan hum before invoking Whisper
+  let peak = 0;
+  for (let i = 0; i < pcm16k.length; i += 4) {
+    const a = Math.abs(pcm16k[i]);
+    if (a > peak) peak = a;
   }
+  if (peak < 0.03) return '';
 
   const pipe = await loadLocalWhisper(onProgress);
   const result = await pipe(pcm16k, {
-    language: 'english',
     task: 'transcribe',
     chunk_length_s: 20,
     stride_length_s: 3,
   });
 
   const text = (result?.text || '')
-    .replace(/\[.*?\]|\(.*?\)/g, '') // strip Whisper non-speech tokens like [BLANK_AUDIO], (music)
+    .replace(/\[.*?\]|\(.*?\)/g, '')
     .replace(/\s+/g, ' ')
     .trim();
 
+  if (isWhisperHallucination(text)) return '';
   return text;
 }
