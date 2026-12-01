@@ -35,7 +35,14 @@ RULES:
    - deadlineDate: concise deadline date/day/timeframe if stated (or null)
    - speaker1Name: first speaker's name if stated (or null)
    - speaker2Name: counterparty's name if stated (or null)
-   - intent: one of "negotiation", "confirm", "edit", "consent", "refuse", "send", "replay"
+   - intent: strictly one of:
+     * "negotiation" — whenever stating deal terms (work, price, materials, advance, deadline)
+     * "edit" — when changing an already stated term (e.g. "change advance to...", "badlo...")
+     * "confirm" — ONLY when explicitly confirming a summary ("yes", "haan", "sahi hai", "correct") without adding new terms
+     * "consent" — when explicitly giving final consent ("I agree", "manzoor hai", "accepted")
+     * "refuse" — when declining or cancelling ("no", "nahi", "cancel")
+     * "send" — when asking to share/send ("send on WhatsApp", "bhejo")
+     * "replay" — when asking to hear a previous contract ("replay last contract", "pichhla sunao")
 
 Return ONLY valid JSON matching this schema, with no markdown fences.`;
 
@@ -46,22 +53,27 @@ function getCleanEnv(name: string): string {
 }
 
 let cachedGeminiModels: { models: string[]; fetchedAt: number } | null = null;
+let lastWorkingGeminiModel: string | null = null;
 
 async function resolveGeminiAudioModels(): Promise<string[]> {
   const preferredOrder = [
-    'gemini-flash-latest',
     'gemini-3.5-flash',
     'gemini-3.8-flash',
     'gemini-3.7-flash',
-    'gemini-flash-lite-latest',
     'gemini-3.5-flash-lite',
     'gemini-3.1-flash-lite',
-    'gemini-3-flash-preview',
+    'gemini-flash-latest',
+    'gemini-flash-lite-latest',
   ];
+
+  const prioritizeLastWorking = (list: string[]) =>
+    lastWorkingGeminiModel && list.includes(lastWorkingGeminiModel)
+      ? [lastWorkingGeminiModel, ...list.filter((m) => m !== lastWorkingGeminiModel)]
+      : list;
 
   const now = Date.now();
   if (cachedGeminiModels && now - cachedGeminiModels.fetchedAt < 10 * 60 * 1000) {
-    return cachedGeminiModels.models;
+    return prioritizeLastWorking(cachedGeminiModels.models);
   }
 
   try {
@@ -82,7 +94,7 @@ async function resolveGeminiAudioModels(): Promise<string[]> {
         ];
         if (ranked.length > 0) {
           cachedGeminiModels = { models: ranked.slice(0, 4), fetchedAt: now };
-          return cachedGeminiModels.models;
+          return prioritizeLastWorking(cachedGeminiModels.models);
         }
       }
     }
@@ -90,7 +102,7 @@ async function resolveGeminiAudioModels(): Promise<string[]> {
     // Fall back cleanly to known live aliases
   }
 
-  return preferredOrder.slice(0, 4);
+  return prioritizeLastWorking(preferredOrder.slice(0, 4));
 }
 
 /**
@@ -186,6 +198,7 @@ async function transcribeWithGeminiAudio(audioBase64Wav: string, languageHint?: 
         lowerText === 'silence' ||
         lowerText === 'no speech';
 
+      lastWorkingGeminiModel = model;
       return {
         usedCloud: true,
         provider: `gemini-audio (${model})`,

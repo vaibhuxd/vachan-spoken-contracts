@@ -705,7 +705,7 @@ export default function App() {
       }
 
       if (currentState === 'READBACK') {
-        if (extraction.intent === 'edit') {
+        if (extraction.intent === 'edit' || extraction.updatedFields.length > 0) {
           if (extraction.terms.advanceInr !== null && extraction.updatedFields.includes('advanceInr')) {
             const amtWords = amountToDevanagariWords(extraction.terms.advanceInr);
             const editDisplay =
