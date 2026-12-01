@@ -205,7 +205,7 @@ export function getSpokenPromptPair(
 ): SpokenPair {
   const isEn = lang === 'en';
   const isTa = lang === 'ta';
-  const spokenName = meta?.name || (key === 'consentOwner' ? 'रमेश' : 'सुरेश');
+  const spokenName = meta?.name || (key === 'consentOwner' ? 'पार्टी वन' : 'पार्टी टू');
   const contractDigits = (meta?.contractId || 'VCH-4821').replace(/[^0-9]/g, '').split('').join(' ');
 
   switch (key) {
@@ -254,27 +254,27 @@ export function getSpokenPromptPair(
     case 'consentOwner':
       if (isTa) {
         return {
-          displayText: `Mudhalil owner sollunga: Naan ${meta?.name || 'Karthik'}, sammathikkiren.`,
-          spokenText: `முதலில் உரிமையாளர் சொல்லுங்கள்: நான் ${meta?.name || 'கார்த்திக்'}, இந்த ஒப்பந்தத்திற்கு சம்மதிக்கிறேன்.`,
+          displayText: `Mudhalil owner sollunga: Naan ${meta?.name || 'Party 1'}, sammathikkiren.`,
+          spokenText: `முதலில் உரிமையாளர் சொல்லுங்கள்: நான் ${meta?.name || 'பார்ட்டி ஒன்'}, இந்த ஒப்பந்தத்திற்கு சம்மதிக்கிறேன்.`,
         };
       }
       if (isEn) {
-        const t = `First, owner please say: I, ${meta?.name || 'Owner'}, agree to this contract.`;
+        const t = `First party please say: I, ${meta?.name || 'Party 1'}, agree to this contract.`;
         return { displayText: t, spokenText: t };
       }
       return {
-        displayText: `Pehle malik boliye: Main ${meta?.name || 'Ramesh'}, manzoor karta hoon.`,
-        spokenText: `पहले मालिक बोलिए: मैं ${spokenName}, यह समझौता मंज़ूर करता हूँ।`,
+        displayText: `Pehle ${meta?.name || 'Party 1'} boliye: Main manzoor karta hoon (or "I agree").`,
+        spokenText: `पहले ${spokenName} बोलिए: मैं यह समझौता मंज़ूर करता हूँ।`,
       };
 
     case 'consentContractor':
       if (isEn) {
-        const t = `Now, contractor please say: I, ${meta?.name || 'Contractor'}, agree to this contract.`;
+        const t = `Second party please say: I, ${meta?.name || 'Party 2'}, agree to this contract.`;
         return { displayText: t, spokenText: t };
       }
       return {
-        displayText: `Ab contractor boliye: Main ${meta?.name || 'Suresh'}, manzoor karta hoon.`,
-        spokenText: `अब कॉन्ट्रैक्टर बोलिए: मैं ${spokenName}, यह समझौता मंज़ूर करता हूँ।`,
+        displayText: `Ab ${meta?.name || 'Party 2'} boliye: Main manzoor karta hoon (or "I agree").`,
+        spokenText: `अब ${spokenName} बोलिए: मैं यह समझौता मंज़ूर करता हूँ।`,
       };
 
     case 'consentRefused':

@@ -12,9 +12,9 @@ import {
 import { SpokenContract, SUPPORTED_LANGUAGES } from '../types/vachan';
 import { formatInr } from '../engine/indianNumeralParser';
 import {
-  buildUpiMilestoneUrl,
+  buildPaymentPrototypeUrl,
   buildWhatsAppShareUrl,
-  downloadContractProofJson,
+  downloadContractProofPdf,
 } from '../engine/shareLinks';
 import { verifyContractSeal } from '../engine/cryptoSeal';
 
@@ -37,7 +37,7 @@ export const SealedContractCard: React.FC<SealedContractCardProps> = ({
   };
 
   const whatsappUrl = buildWhatsAppShareUrl(contract);
-  const upiUrl = buildUpiMilestoneUrl(contract);
+  const paymentPageUrl = buildPaymentPrototypeUrl(contract);
 
   return (
     <div className={`sealed-card ${contract.status === 'PENDING_SYNC' ? 'pending-sync' : ''}`}>
@@ -128,15 +128,20 @@ export const SealedContractCard: React.FC<SealedContractCardProps> = ({
         >
           <Share2 size={16} /> Share on WhatsApp
         </a>
-        <a href={upiUrl} className="action-btn upi">
-          <IndianRupee size={16} /> Pay {formatInr(contract.advanceInr > 0 ? contract.advanceInr : contract.totalAmountInr)} UPI
+        <a
+          href={paymentPageUrl}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="action-btn upi"
+        >
+          <IndianRupee size={16} /> Pay {formatInr(contract.advanceInr > 0 ? contract.advanceInr : contract.totalAmountInr)}
         </a>
         <button
           type="button"
           className="action-btn json"
-          onClick={() => downloadContractProofJson(contract)}
+          onClick={() => downloadContractProofPdf(contract)}
         >
-          <Download size={16} /> Proof JSON
+          <Download size={16} /> Download PDF
         </button>
       </div>
     </div>

@@ -75,8 +75,8 @@ import { VaultDrawer } from './components/VaultDrawer';
 import { buildWhatsAppShareUrl } from './engine/shareLinks';
 
 const DEFAULT_SPEAKERS: SpeakerProfile[] = [
-  { role: 'owner', name: 'Ramesh', language: 'hi', consentCaptured: false },
-  { role: 'contractor', name: 'Suresh', language: 'hi', consentCaptured: false },
+  { role: 'owner', name: 'Party 1', language: 'en', consentCaptured: false },
+  { role: 'contractor', name: 'Party 2', language: 'en', consentCaptured: false },
 ];
 
 export default function App() {
@@ -481,13 +481,25 @@ export default function App() {
         currentState,
       });
 
+      // Dynamically apply real spoken speaker names (e.g., "I am Rahul paying Amit...")
+      const namedSpeakers = nextSpeakers.map((sp, i) => {
+        if (i === 0 && extraction.detectedNames.speaker1 && (sp.name === 'Party 1' || !input.speakerName)) {
+          return { ...sp, name: extraction.detectedNames.speaker1 };
+        }
+        if (i === 1 && extraction.detectedNames.speaker2 && (sp.name === 'Party 2' || !input.speakerName)) {
+          return { ...sp, name: extraction.detectedNames.speaker2 };
+        }
+        return sp;
+      });
+      setSpeakers(namedSpeakers);
+
       appendLog({
         speaker: input.speaker,
         speakerLabel:
           input.speakerName ||
           (input.speaker === 'speaker1'
-            ? `${nextSpeakers[0].name} (Owner)`
-            : `${nextSpeakers[1].name} (Contractor)`),
+            ? `${namedSpeakers[0].name} (Party 1)`
+            : `${namedSpeakers[1].name} (Party 2)`),
         text: input.text,
         language: detectedLang,
         confidence: input.confidence,
@@ -554,11 +566,11 @@ export default function App() {
         setLoopholes(detectedLoopholes);
 
         if (detectedLoopholes.length === 0) {
-          await enterReadbackState(extraction.terms, nextSpeakers);
+          await enterReadbackState(extraction.terms, namedSpeakers);
         } else if (
           extraction.terms.workScope &&
           extraction.terms.totalAmountInr !== null &&
-          (currentState === 'CLARIFYING' || extraction.terms.materialsBy !== null)
+          (currentState === 'CLARIFYING' || extraction.terms.materialsBy !== null || detectedLoopholes.length <= 2)
         ) {
           setVachanState('CLARIFYING');
           const q = detectedLoopholes[0];
@@ -631,12 +643,12 @@ export default function App() {
           setVachanState('CONSENT');
           setConsentTurnIndex(0);
           audioEngineRef.current?.startRecordingConsentClip();
-          const c1 = getSpokenPromptPair('consentOwner', nextSpeakers[0].language, {
-            name: nextSpeakers[0].name,
+          const c1 = getSpokenPromptPair('consentOwner', namedSpeakers[0].language, {
+            name: namedSpeakers[0].name,
           });
-          await vachanSpeak(c1.displayText, nextSpeakers[0].language, {
+          await vachanSpeak(c1.displayText, namedSpeakers[0].language, {
             spokenText: c1.spokenText,
-            hint: 'Recording Speaker 1 vocal consent clip...',
+            hint: `Recording ${namedSpeakers[0].name}'s vocal consent...`,
           });
           armSilenceWatchdog();
           return;
@@ -656,12 +668,12 @@ export default function App() {
           return;
         }
 
-        if (extraction.intent === 'consent' || /manzoor|agree|sammath|haan|yes/i.test(input.text)) {
+        if (extraction.intent === 'consent' || /manzoor|agree|accept|sammath|haan|yes|ok|okay|done|deal/i.test(input.text)) {
           const clipUrl = await audioEngineRef.current?.stopRecordingConsentClip();
           const clipHash = await sha256Hex(`${input.text}|${clipUrl || Date.now()}`);
           const idx = stateRef.current.consentTurnIndex;
 
-          const updatedSpeakers = nextSpeakers.map((sp, i) =>
+          const updatedSpeakers = namedSpeakers.map((sp, i) =>
             i === idx
               ? {
                   ...sp,

@@ -255,14 +255,25 @@ export function parseIndianAmounts(
     }
   }
 
-  // 5. Formatted or raw digits >= 500 ("42,000", "10000", "12,500") — avoid catching dates like "15 tareekh"
-  const digitRegex = /\b(\d{1,2}(?:,\d{2,3})+|\d{3,7})\b/g;
+  // 5. Formatted or raw digits ("42,000", "10000", "2,500", "500", or currency-tagged "₹200" / "150 rupees")
+  const digitRegex = /\b(\d{1,2}(?:,\d{2,3})+|\d{2,7})\b/g;
   let dm: RegExpExecArray | null;
   while ((dm = digitRegex.exec(lower)) !== null) {
     const cleaned = dm[1].replace(/,/g, '');
     const value = parseInt(cleaned, 10);
-    // Avoid duplicating a value already matched as part of "42k" or date years (2025-2030)
-    if (value >= 300 && !(value >= 2024 && value <= 2035)) {
+    const matchIdx = dm.index;
+    const around = lower.slice(Math.max(0, matchIdx - 18), Math.min(lower.length, matchIdx + dm[0].length + 18));
+    const looksLikeDateOrCount =
+      /\b(tareekh|tarikh|jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec|din|days?|weeks?|hafte|months?|mahine|bhk|bags?|kilos?|kg|pieces?)\b/i.test(
+        around
+      ) && value <= 200;
+    const hasMoneyCue = /\b(rupees?|rupaye|bucks|inr|total|advance|deposit|rent|price|rate|cost|pay|paying|fee|for|mein)\b/i.test(around);
+
+    if (
+      !looksLikeDateOrCount &&
+      !(value >= 2024 && value <= 2035) &&
+      (value >= 250 || (value >= 50 && hasMoneyCue))
+    ) {
       const alreadyPresent = results.some((r) => r.value === value);
       if (!alreadyPresent) {
         results.push({
